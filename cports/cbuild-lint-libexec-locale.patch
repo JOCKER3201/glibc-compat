@@ -1,0 +1,29 @@
+diff --git a/src/cbuild/core/template.py b/src/cbuild/core/template.py
+index 94f567022..0cef33b58 100644
+--- a/src/cbuild/core/template.py
++++ b/src/cbuild/core/template.py
+@@ -353,6 +353,8 @@ default_options = {
+     "lintcomp": (True, False),
+     "lintstatic": (True, False),
+     "lintpixmaps": (True, False),
++    "lintlibexec": (True, False),
++    "lintliblocale": (True, False),
+     "etcfiles": (False, False),
+     "distlicense": (True, False),
+     "empty": (False, False),
+diff --git a/src/cbuild/hooks/pkg/098_lint.py b/src/cbuild/hooks/pkg/098_lint.py
+index 14f0d7308..753e5eba9 100644
+--- a/src/cbuild/hooks/pkg/098_lint.py
++++ b/src/cbuild/hooks/pkg/098_lint.py
+@@ -211,6 +211,11 @@ def invoke(pkg):
+         "tests",
+         "usr",
+     ]:
++        # foreign software that hardcodes these paths may opt out
++        if d == "libexec" and not pkg.options["lintlibexec"]:
++            continue
++        if d == "lib/locale" and not pkg.options["lintliblocale"]:
++            continue
+         if (pkg.destdir / "usr" / d).exists():
+             pkg.log_red(f"forbidden path '/usr/{d}'")
+             lintfail = True

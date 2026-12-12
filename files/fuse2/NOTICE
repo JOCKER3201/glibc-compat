@@ -1,0 +1,19 @@
+libfuse.so.2 in glibc-compat
+============================
+
+The library is libfuse 2.9.9 (https://github.com/libfuse/libfuse), the
+userspace library of FUSE 2, by the authors listed in AUTHORS. It is licensed
+under the GNU Lesser General Public License, version 2.1 (COPYING.LIB).
+AUTHORS and COPYING.LIB are those of the upstream release, tag fuse-2.9.9.
+
+The binary is libfuse.so.2.9.9 from Arch Linux's package fuse2 2.9.9-6,
+fuse2-2.9.9-6-x86_64.pkg.tar.zst from https://archive.archlinux.org/packages/f/fuse2/
+(sha256 9da48ac65195c414973c6e171e19d890784a739e28288cbaa44c54472bbe0c1d),
+unmodified. Arch Linux built it from the upstream release fuse-2.9.9
+(https://github.com/libfuse/libfuse/releases/tag/fuse-2.9.9) with the patches
+of its package, https://gitlab.archlinux.org/archlinux/packaging/packages/fuse2,
+where the corresponding source can be obtained.
+
+The library mounts and unmounts through the setuid helper
+/usr/bin/fusermount, which Chimera Linux's fuse package provides as a link to
+FUSE 3's fusermount3.

@@ -1,0 +1,6 @@
+# Assembled system tree and packages (built locally from flatpak runtimes;
+# they contain third-party binaries and are never committed).
+/build/
+*.apk
+# Python bytecode (would carry local paths)
+__pycache__/

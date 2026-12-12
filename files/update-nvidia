@@ -1,0 +1,802 @@
+#!/bin/sh
+# update-nvidia — NVIDIA's userspace for the glibc programs of glibc-compat.
+#
+# glibc-compat carries no NVIDIA file. On a machine with NVIDIA's proprietary
+# driver (its userspace installed by a host package, which names
+# /usr/lib/libGLX_nvidia.so.<version> after the driver version), this script
+# downloads NVIDIA's installer of exactly that driver version from
+# download.nvidia.com, checks it against the SHA-256 sum NVIDIA publishes next
+# to it and unpacks the glibc userspace libraries, 64- and 32-bit and
+# unmodified, into /usr/lib/{x86_64,i386}-linux-gnu/GL/nvidia-<version>, laid
+# out like flatpak's org.freedesktop.Platform.GL{,32}.nvidia extensions.
+# Their manifests are linked into the shared GL directories, their library
+# directories registered in /usr/lib/glibc-compat/ld.so.conf.d/nvidia.conf,
+# and ld.so.cache is rebuilt. Every path is recorded before it is created,
+# so a driver update, the removal of the driver and --remove take exactly
+# those paths away, also after an interrupted run.
+# /usr/lib/glibc-compat/nvidia holds that record (files, or files.new while a
+# run is not finished), the version, where the installer came from (source),
+# how it was set up (setup) and NVIDIA's license (LICENSE).
+#
+# glibc-compat's apk trigger runs it on glibc-compat's own installation and
+# upgrades and whenever the host's NVIDIA driver package changes; its
+# pre-deinstall script runs it with --remove.
+set -eu
+umask 022
+
+usage() {
+    cat <<'EOF'
+Usage: update-nvidia [--auto | --version=X.Y.Z | --remove] [--run=FILE]
+                     [--no-ld-cache] [--root=DIR]
+
+Sets up NVIDIA's userspace (OpenGL, EGL, Vulkan, CUDA, NVENC/NVDEC, VDPAU,
+OpenCL, NGX) for glibc programs to match the NVIDIA driver of this machine.
+Run it as root.
+
+  --auto            Follow the installed NVIDIA driver (default): set up its
+                    version, replace another one, or remove the userspace
+                    when there is no NVIDIA driver any more.
+  --version=X.Y.Z   Set up this driver version instead, once: the next run
+                    of glibc-compat's trigger follows the installed driver
+                    again.
+  --remove          Remove what an earlier run set up.
+  --run=FILE        Use this NVIDIA installer (NVIDIA-Linux-x86_64-X.Y.Z.run)
+                    instead of downloading it, e.g. offline. It is copied
+                    into /var/cache/glibc-compat first and checked against
+                    FILE.sha256sum if that is there.
+  --no-ld-cache     Do not rebuild ld.so.cache (the caller does).
+  --root=DIR        Work on a system tree under DIR (tests); ld.so.cache is
+                    not rebuilt there.
+  -h, --help        Show this help.
+EOF
+}
+
+say() { echo "glibc-compat: $*"; }
+warn() { echo "update-nvidia: warning: $*" >&2; }
+die() {
+    echo "update-nvidia: $*" >&2
+    exit 1
+}
+# KEEPING names the version that stays set up while another one is set up;
+# if the run ends in failure before the old one is removed, it says so.
+KEEPING=
+V=
+
+MODE=auto
+WANT=
+RUN=
+ROOT=
+LD_CACHE=1
+for arg in "$@"; do
+    case $arg in
+        --auto)
+            MODE=auto
+            WANT=
+            ;;
+        --remove) MODE=remove ;;
+        --version=?*)
+            MODE=version
+            WANT=${arg#--version=}
+            ;;
+        --run=?*) RUN=${arg#--run=} ;;
+        --no-ld-cache) LD_CACHE=0 ;;
+        --root=?*) ROOT=${arg#--root=} ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *) die "unknown option: $arg (see --help)" ;;
+    esac
+done
+# --root=/ is the live system
+while :; do
+    case $ROOT in
+        */) ROOT=${ROOT%/} ;;
+        *) break ;;
+    esac
+done
+case $WANT in
+    '' | [0-9]*.[0-9]*) ;;
+    *) die "--version takes a driver version such as 620.70.06" ;;
+esac
+case $WANT in *[!0-9.]*) die "--version takes a driver version such as 620.70.06" ;; esac
+if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
+    die "run it as root (or with --root=DIR on a test tree)"
+fi
+
+OWN=$ROOT/usr/lib/glibc-compat
+STATE=$OWN/nvidia
+LIB64=$ROOT/usr/lib/x86_64-linux-gnu
+LIB32=$ROOT/usr/lib/i386-linux-gnu
+CONF=$OWN/ld.so.conf.d/nvidia.conf
+CONF_HEADER_RE='^# glibc-compat: NVIDIA .* set up by update-nvidia$'
+CACHE=$ROOT/var/cache/glibc-compat
+# names of the files in CACHE that update-nvidia downloaded or copied there
+MARK=$CACHE/.update-nvidia-downloads
+URL_BASE=https://download.nvidia.com/XFree86/Linux-x86_64
+# merge-dirs of the org.freedesktop.Platform.GL extension point
+MERGE_DIRS="vulkan/icd.d glvnd/egl_vendor.d egl/egl_external_platform.d OpenCL/vendors lib/dri lib/d3d lib/gbm vulkan/explicit_layer.d vulkan/implicit_layer.d vdpau"
+# Raise it when the layout of what update-nvidia sets up changes: a setup of
+# another layout is redone.
+LAYOUT=1
+
+[ -d "$OWN" ] || die "glibc-compat is not installed under ${ROOT:-/}"
+[ "$MODE" = remove ] || [ -d "$LIB64" ] || die "glibc-compat is not installed under ${ROOT:-/}"
+
+# The driver version of this machine, from the host's NVIDIA userspace
+# package, which names its libraries after it: the version that
+# libGLX_nvidia.so.0 points to or, without that link, the only
+# libGLX_nvidia.so.<version>. The loaded kernel module is not asked: it stays
+# loaded after the driver package is removed, until a reboot, and the
+# userspace set up here must follow the package.
+version_of() { # <file name>
+    v=${1##*/libGLX_nvidia.so.}
+    case $v in
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    case $v in *[!0-9.]* | .* | *.) return 1 ;; esac
+    echo "$v"
+}
+driver_version() {
+    if [ -L "$ROOT/usr/lib/libGLX_nvidia.so.0" ]; then
+        t=$(readlink "$ROOT/usr/lib/libGLX_nvidia.so.0")
+        if v=$(version_of "/${t##*/}") && [ -f "$ROOT/usr/lib/libGLX_nvidia.so.$v" ]; then
+            echo "$v"
+            return
+        fi
+    fi
+    found=
+    for f in "$ROOT"/usr/lib/libGLX_nvidia.so.*; do
+        [ -f "$f" ] || continue
+        v=$(version_of "$f") || continue
+        found="$found $v"
+    done
+    case $found in
+        '') ;;
+        ' '*' '*) die "several NVIDIA driver versions in $ROOT/usr/lib (libGLX_nvidia.so.:$found) and no libGLX_nvidia.so.0 pointing to one; pass --version" ;;
+        *) echo "${found# }" ;;
+    esac
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d ' ' -f 1
+    elif command -v sha256 >/dev/null 2>&1; then
+        sha256 -q "$1"
+    else
+        openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1
+    fi
+}
+valid_sum() {
+    case $1 in '' | *[!0-9a-f]*) return 1 ;; esac
+    [ "${#1}" -eq 64 ]
+}
+
+# Over HTTPS only (redirects too), without the caller's curl configuration,
+# giving up on a stalled transfer.
+download() { # <url> <file>
+    command -v curl >/dev/null 2>&1 || die "curl is needed to download NVIDIA's installer"
+    curl -q -fsSL --proto =https --proto-redir =https --retry 3 --connect-timeout 30 \
+        --speed-limit 10240 --speed-time 60 -o "$2" "$1"
+}
+
+# The record: every path, written down before it is created.
+has_record() {
+    [ -e "$STATE/files" ] || [ -e "$STATE/files.new" ] || [ -e "$STATE/version" ]
+}
+is_recorded() { # <path>
+    for r in "$STATE/files" "$STATE/files.new"; do
+        [ -f "$r" ] && grep -qxF -- "${1#"$ROOT"}" "$r" && return 0
+    done
+    return 1
+}
+record() { printf '%s\n' "${1#"$ROOT"}" >> "$STATE/files.new"; }
+# No directory between the GL directory and a recorded path is a symlink
+# (rm and rmdir do not follow the last component, but they do follow those).
+plain_dirs() { # <recorded path below a GL directory>
+    gl=${1%%/GL/*}/GL
+    [ ! -L "$ROOT$gl" ] || return 1
+    d=$ROOT$gl
+    rest=${1#"$gl"/}
+    while :; do
+        case $rest in
+            */*) ;;
+            *) return 0 ;;
+        esac
+        d=$d/${rest%%/*}
+        rest=${rest#*/}
+        [ ! -L "$d" ] || return 1
+    done
+}
+# Remove what the record lists, deepest paths first: in its own nvidia-*
+# trees everything; in the shared GL directories only its links into
+# nvidia-* trees and the directories it made, when they are empty (packages
+# may have put files there since); nvidia.conf only as it wrote it. Any other
+# recorded path is damage and stays.
+remove_recorded() {
+    if [ -e "$STATE/files" ] || [ -e "$STATE/files.new" ]; then
+        list=$(cat "$STATE/files" "$STATE/files.new" 2>/dev/null | LC_ALL=C sort -r -u) ||
+            die "cannot read the record in $STATE"
+        printf '%s\n' "$list" | while IFS= read -r p; do
+            case $p in */../* | */.. | */./* | */.) continue ;; esac
+            t=$ROOT$p
+            case $p in
+                /usr/lib/x86_64-linux-gnu/GL/nvidia-[0-9]* | /usr/lib/i386-linux-gnu/GL/nvidia-[0-9]*)
+                    plain_dirs "$p" || continue
+                    if [ -L "$t" ] || [ -f "$t" ]; then
+                        rm -f "$t"
+                    elif [ -d "$t" ]; then
+                        rmdir "$t" 2>/dev/null || :
+                    fi
+                    ;;
+                /usr/lib/x86_64-linux-gnu/GL/?* | /usr/lib/i386-linux-gnu/GL/?*)
+                    plain_dirs "$p" || continue
+                    if [ -L "$t" ]; then
+                        case $(readlink "$t") in
+                            */nvidia-[0-9]*/*) rm -f "$t" ;;
+                        esac
+                    elif [ -d "$t" ]; then
+                        rmdir "$t" 2>/dev/null || :
+                    fi
+                    ;;
+                "${CONF#"$ROOT"}")
+                    if [ -f "$t" ] && [ ! -L "$t" ] && head -n 1 "$t" | grep -q "$CONF_HEADER_RE"; then
+                        rm -f "$t"
+                    fi
+                    ;;
+            esac
+        done
+    fi
+    rm -f "$STATE/files" "$STATE/files.new" "$STATE/version" "$STATE/source" \
+        "$STATE/setup" "$STATE/LICENSE"
+    rmdir "$STATE" 2>/dev/null || :
+}
+# Everything recorded is still there.
+intact() {
+    [ -f "$STATE/files" ] && [ ! -e "$STATE/files.new" ] || return 1
+    while IFS= read -r p; do
+        [ -e "$ROOT$p" ] || [ -L "$ROOT$p" ] || return 1
+    done < "$STATE/files"
+}
+
+# The download cache: installers, their checksum files and partial
+# downloads. Emptied once NVIDIA's userspace is set up and by --remove;
+# without a driver, what update-nvidia put there itself goes (an installer
+# put there by hand for a driver still to come stays). In a tree without
+# /var/cache (--root), the parents this run creates go with it.
+CACHE_PARENTS=
+make_cache() {
+    for d in "$ROOT/var" "$ROOT/var/cache"; do
+        [ ! -d "$d" ] || continue
+        mkdir "$d"
+        CACHE_PARENTS="$d $CACHE_PARENTS"
+    done
+    [ -d "$CACHE" ] || mkdir "$CACHE"
+}
+mark_ours() { printf '%s\n' "$1" >> "$MARK"; }
+ours() { [ -f "$MARK" ] && grep -qxF -- "$1" "$MARK"; }
+clear_cache() {
+    [ -d "$CACHE" ] || return 0
+    rm -f "$CACHE"/NVIDIA-Linux-x86_64-*.run "$CACHE"/NVIDIA-Linux-x86_64-*.run.part \
+        "$CACHE"/NVIDIA-Linux-x86_64-*.run.sha256sum "$MARK"
+    rmdir "$CACHE" 2>/dev/null || return 0
+    for d in $CACHE_PARENTS; do
+        rmdir "$d" 2>/dev/null || :
+    done
+}
+clear_downloads() {
+    [ -d "$CACHE" ] || return 0
+    rm -f "$CACHE"/NVIDIA-Linux-x86_64-*.run.part
+    if [ -f "$MARK" ]; then
+        while IFS= read -r n; do
+            case $n in
+                */*) ;;
+                NVIDIA-Linux-x86_64-*.run | NVIDIA-Linux-x86_64-*.run.sha256sum) rm -f "$CACHE/$n" ;;
+            esac
+        done < "$MARK"
+        rm -f "$MARK"
+    fi
+    rmdir "$CACHE" 2>/dev/null || :
+}
+
+rebuild_cache() {
+    [ "$LD_CACHE" -eq 1 ] || return 0
+    if [ -n "$ROOT" ]; then
+        say "ld.so.cache under $ROOT is not rebuilt (--root)"
+        return 0
+    fi
+    "$OWN/libexec/update-ld-cache"
+}
+
+# Only one run at a time: a lock on glibc-compat's directory, which the
+# kernel drops when the process ends, however it ends.
+command -v flock >/dev/null 2>&1 || die "flock is needed"
+exec 9<"$OWN"
+if ! flock -n 9; then
+    say "waiting for another update-nvidia to finish ..."
+    flock -w 1800 9 || die "cannot lock $OWN: another update-nvidia has been running for 30 minutes, or flock failed"
+fi
+WORK=
+PART=
+on_exit() { # <exit status>
+    rm -rf ${WORK:+"$WORK"} ${PART:+"$PART"}
+    if [ "$1" -ne 0 ] && [ -n "$KEEPING" ]; then
+        echo "update-nvidia: glibc programs keep NVIDIA's userspace $KEEPING, which matches the kernel module only until the reboot into driver $V; run update-nvidia as root again before then" >&2
+    fi
+}
+trap 'on_exit $?' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# work directories of runs that were killed
+rm -rf "$LIB64"/GL/.nvidia-*.work
+
+installed=$(cat "$STATE/version" 2>/dev/null || :)
+
+if [ "$MODE" = remove ]; then
+    clear_cache
+    if has_record; then
+        remove_recorded
+        say "removed NVIDIA's userspace ${installed:+$installed }for glibc programs"
+        rebuild_cache
+    fi
+    exit 0
+fi
+
+# The separate glibc-compat-nvidia package of older releases brings its own.
+if [ -f "$OWN/buildinfo-nvidia" ]; then
+    say "glibc-compat-nvidia is installed; it provides NVIDIA's userspace"
+    exit 0
+fi
+
+V=$WANT
+if [ -z "$V" ]; then
+    V=$(driver_version) || exit 1
+fi
+if [ -z "$V" ]; then
+    clear_downloads
+    if has_record; then
+        remove_recorded
+        say "no NVIDIA driver any more: removed NVIDIA's userspace ${installed:+$installed }for glibc programs"
+        rebuild_cache
+    fi
+    exit 0
+fi
+VD=$(echo "$V" | tr . -)
+DEST64=$LIB64/GL/nvidia-$VD
+DEST32=$LIB32/GL/nvidia-$VD
+
+# How it is set up besides the version: with the 32-bit part when
+# glibc-compat has one (its 32-bit Mesa), and without NVIDIA's Vulkan
+# manifest when the host's names the driver by soname: the glibc Vulkan
+# loader also reads the host's /usr/share/vulkan/icd.d, and through
+# ld.so.cache that manifest already reaches this driver (a second one would
+# list every NVIDIA GPU twice).
+WITH32=0
+[ ! -d "$LIB32/GL/default" ] || WITH32=1
+skip_icd=0
+host_icd=$ROOT/usr/share/vulkan/icd.d/nvidia_icd.json
+[ ! -f "$host_icd" ] || ! grep -q '"libGLX_nvidia\.so\.0"' "$host_icd" || skip_icd=1
+SETUP="layout=$LAYOUT with32=$WITH32 host-icd=$skip_icd"
+if [ "$installed" = "$V" ] && [ -f "$CONF" ] &&
+    [ "$(cat "$STATE/setup" 2>/dev/null || :)" = "$SETUP" ] && intact; then
+    # nothing to set up; the cache may still lack it after a failed rebuild
+    [ -n "$ROOT" ] || rebuild_cache
+    exit 0
+fi
+[ -z "$installed" ] || [ "$installed" = "$V" ] || KEEPING=$installed
+
+# Nothing it did not create is ever replaced (checked before anything is
+# downloaded, and again before anything is removed).
+for p in "$DEST64" "$CONF"; do
+    if { [ -e "$p" ] || [ -L "$p" ]; } && ! is_recorded "$p"; then
+        die "$p exists but was not set up by update-nvidia; remove it first"
+    fi
+done
+if [ "$WITH32" -eq 1 ] && { [ -e "$DEST32" ] || [ -L "$DEST32" ]; } && ! is_recorded "$DEST32"; then
+    die "$DEST32 exists but was not set up by update-nvidia; remove it first"
+fi
+if command -v bsdtar >/dev/null 2>&1; then
+    TAR=bsdtar
+elif tar --version 2>/dev/null | grep -q -e bsdtar -e libarchive; then
+    TAR=tar
+else
+    die "bsdtar (libarchive) is needed to unpack NVIDIA's installer"
+fi
+
+# --- NVIDIA's installer ---------------------------------------------------
+# It is used from the cache directory, which only root can change, so the
+# file that was checked is the file that is unpacked.
+NAME=NVIDIA-Linux-x86_64-$V.run
+make_cache
+if [ "$(id -u)" -eq 0 ]; then
+    [ ! -L "$CACHE" ] && [ -n "$(find "$CACHE" -maxdepth 0 -user 0 ! -perm -0020 ! -perm -0002)" ] ||
+        die "$CACHE must be a directory of root's that only root can write to"
+fi
+RUN_FILE=$CACHE/$NAME
+if [ -n "$RUN" ]; then
+    [ -f "$RUN" ] || die "no such file: $RUN"
+    want_sum=
+    if [ -f "$RUN.sha256sum" ]; then
+        want_sum=$(awk 'NR == 1 { print $1 }' "$RUN.sha256sum")
+        valid_sum "$want_sum" || die "$RUN.sha256sum holds no SHA-256 sum"
+    else
+        warn "there is no $RUN.sha256sum: $RUN is used without a checksum"
+    fi
+    PART=$RUN_FILE.part
+    cp "$RUN" "$PART" || die "cannot copy $RUN to $CACHE"
+    got_sum=$(sha256_of "$PART")
+    [ -z "$want_sum" ] || [ "$got_sum" = "$want_sum" ] || die "$RUN does not match $RUN.sha256sum"
+    mv -f "$PART" "$RUN_FILE"
+    PART=
+    mark_ours "$NAME"
+    # with its checksum, a copy can serve a later run too
+    if [ -n "$want_sum" ]; then
+        echo "$want_sum  $NAME" > "$RUN_FILE.sha256sum"
+        mark_ours "$NAME.sha256sum"
+    else
+        rm -f "$RUN_FILE.sha256sum"
+    fi
+    SOURCE="file $RUN sha256:$got_sum"
+else
+    # An installer in the cache together with its .sha256sum (put there for
+    # an installation without network, or left by an earlier run) is used
+    # when the two match.
+    seeded=0
+    if [ -f "$RUN_FILE" ] && [ -f "$RUN_FILE.sha256sum" ]; then
+        want_sum=$(awk 'NR == 1 { print $1 }' "$RUN_FILE.sha256sum")
+        if valid_sum "$want_sum" && [ "$(sha256_of "$RUN_FILE")" = "$want_sum" ]; then
+            seeded=1
+        fi
+    fi
+    if [ "$seeded" -eq 1 ]; then
+        say "using $RUN_FILE"
+        if ours "$NAME"; then
+            SOURCE="$RUN_FILE (left by an earlier run) sha256:$want_sum"
+        else
+            SOURCE="$RUN_FILE (put there by hand) sha256:$want_sum"
+        fi
+    else
+        say "downloading NVIDIA's driver $V installer from download.nvidia.com ..."
+        download "$URL_BASE/$V/$NAME.sha256sum" "$RUN_FILE.sha256sum" ||
+            die "cannot download $URL_BASE/$V/$NAME.sha256sum"
+        mark_ours "$NAME.sha256sum"
+        want_sum=$(awk 'NR == 1 { print $1 }' "$RUN_FILE.sha256sum")
+        valid_sum "$want_sum" || die "unexpected checksum file from NVIDIA"
+        rm -f "$RUN_FILE"
+        PART=$RUN_FILE.part
+        download "$URL_BASE/$V/$NAME" "$PART" || die "cannot download $URL_BASE/$V/$NAME"
+        [ "$(sha256_of "$PART")" = "$want_sum" ] || die "$NAME does not match NVIDIA's SHA-256 sum"
+        mv -f "$PART" "$RUN_FILE"
+        PART=
+        mark_ours "$NAME"
+        SOURCE="$URL_BASE/$V/$NAME sha256:$want_sum"
+    fi
+fi
+RUN=$RUN_FILE
+
+# The installer is a shell script with a tar archive appended after "skip"
+# lines; bsdtar recognises the archive's compression by itself. The archive
+# records NVIDIA's build user (uid 1000) as owner: root's tar would restore
+# that, which makes a local user the owner of system libraries, so neither
+# owners nor modes are extracted (the modes come from the manifest below).
+untar() { "$TAR" --no-same-owner --no-same-permissions "$@"; }
+header=$(head -n 40 "$RUN" | tr -d '\0')
+skip=$(printf '%s\n' "$header" | sed -n 's/^skip=\([0-9][0-9]*\)$/\1/p' | head -n 1)
+run_version=$(printf '%s\n' "$header" | sed -n 's/^version_string=\([0-9.]*\)$/\1/p' | head -n 1)
+[ -n "$skip" ] || die "$RUN does not look like NVIDIA's installer"
+[ "$run_version" = "$V" ] || die "$RUN is driver ${run_version:-?}, not $V"
+
+# Work next to the destination, on the same file system.
+WORK=$LIB64/GL/.nvidia-$VD.work
+mkdir -p "$WORK/x" "$WORK/64" "$WORK/32"
+# The manifest and NVIDIA's license are read as data (-O): whatever kind of
+# entry the archive has for them, nothing but their content reaches the disk.
+tail -n +"$skip" "$RUN" | untar -xqOf - .manifest > "$WORK/manifest" ||
+    die "cannot read the manifest of $RUN"
+tail -n +"$skip" "$RUN" | untar -xqOf - LICENSE > "$WORK/LICENSE" 2>/dev/null || :
+
+# What to take, from NVIDIA's manifest ("path perms TYPE [ARCH] ... [target]
+# MODULE:..."): the libraries of the GL extension (libglxserver_nvidia too,
+# as flathub's extension has it), their symlinks, the manifests and data
+# files. Not taken: libglvnd and the OpenCL ICD loader (the runtime has
+# them), the X server driver, the GTK parts of nvidia-settings, tools,
+# kernel sources.
+#   F <arch> <member> <destination> <mode>   (arch: 64, 32 or both)
+#   L <arch> <destination> <target>
+#   X <reason>                               (an entry that is not accepted)
+# Every path is made of plain names (no "..", "." or empty component, no
+# leading "-"), every link target is a plain name or "../" and one, a file
+# mode is one of 0444, 0644, 0555 and 0755, no destination comes twice, and
+# whatever goes straight into lib/ has one of NVIDIA's library names: those
+# directories come before the runtime's in ld.so.cache.
+awk -v ver="$V" '
+    function base(p) { sub(/.*\//, "", p); return p }
+    function plain(n) { return n ~ /^[A-Za-z0-9_+][A-Za-z0-9._+-]*$/ }
+    function nvlib(n) {
+        return n ~ /^lib(nvidia-[A-Za-z0-9_+-]+|cuda|cudadebugger|nvcuvid|nvoptix|GLX_nvidia|EGL_nvidia|GLESv1_CM_nvidia|GLESv2_nvidia|vdpau_nvidia|glxserver_nvidia)\.so(\.[0-9]+)*$/
+    }
+    function safe(p,   n, i, c) {
+        n = split(p, c, "/")
+        if (n == 0 || p ~ /\/$/) return 0
+        for (i = 1; i <= n; i++) if (!plain(c[i])) return 0
+        if (p ~ /^lib\/[^\/]+$/ && !nvlib(c[2])) return 0
+        return 1
+    }
+    function claim(a, d) {
+        if (a == "both") return claim("64", d) && claim("32", d)
+        if ((a, d) in seen) return 0
+        seen[a, d] = 1
+        return 1
+    }
+    function file(a, member, dst) {
+        if (!safe(member) || !safe(dst)) { print "X unsafe path: " $0; return }
+        if (perm !~ /^0(444|644|555|755)$/) { print "X unexpected mode: " $0; return }
+        if (!claim(a, dst)) { print "X destination listed twice: " $0; return }
+        printf "F %s %s %s %s\n", a, member, dst, perm
+    }
+    function link(a, dst, t,   n) {
+        n = t; sub(/^\.\.\//, "", n)
+        if (!safe(dst) || !plain(n)) { print "X unsafe link: " $0; return }
+        if (!claim(a, dst)) { print "X destination listed twice: " $0; return }
+        printf "L %s %s %s\n", a, dst, t
+    }
+    $2 !~ /^[0-7][0-7][0-7][0-7]$/ { next }
+    {
+        path = $1; sub(/^\.\//, "", path)
+        perm = $2; type = $3
+        arch = ($4 == "COMPAT32") ? "32" : "64"
+        target = ($NF ~ /^MODULE:/) ? $(NF - 1) : $NF
+    }
+    type ~ /^(OPENGL|CUDA|NVCUVID|ENCODEAPI|OPENCL|TLS|UTILITY|VDPAU|GLX_MODULE_SHARED)_LIB$/ {
+        if (base(path) ~ /^libnvidia-gtk[23]\./) next
+        file(arch, path, "lib/" base(path))
+        next
+    }
+    type ~ /^(OPENGL|CUDA|NVCUVID_LIB|ENCODEAPI_LIB|OPENCL_LIB|UTILITY_LIB|VDPAU)_SYMLINK$/ {
+        if (path == "libGLX_indirect.so.0") next
+        if (!plain(path)) { print "X unsafe link: " $0; next }
+        link(arch, "lib/" path, base(target))
+        next
+    }
+    type == "GBM_BACKEND_LIB_SYMLINK" {
+        if (!plain(path)) { print "X unsafe link: " $0; next }
+        link(arch, "lib/gbm/" path, "../" base(target))
+        next
+    }
+    type == "VULKAN_ICD_JSON" || type == "VULKANSC_ICD_JSON" {
+        sub_dir = $4
+        if (sub_dir !~ /^(icd|implicit_layer|explicit_layer)\.d\/$/ || !plain(path)) {
+            print "X unsafe path: " $0
+            next
+        }
+        file("both", path, (type == "VULKAN_ICD_JSON" ? "vulkan/" : "vulkansc/") sub_dir path)
+        next
+    }
+    type == "GLVND_EGL_ICD_JSON" { file("both", path, "glvnd/egl_vendor.d/" path); next }
+    type == "EGL_EXTERNAL_PLATFORM_JSON" { file("both", path, "egl/egl_external_platform.d/" path); next }
+    type == "CUDA_ICD" { file("both", path, "OpenCL/vendors/" path); next }
+    type == "OPENGL_DATA" { file("both", path, "share/nvidia/" base(path)); next }
+    type == "APPLICATION_PROFILE" {
+        file("both", path, "share/nvidia/" path)
+        unversioned = path
+        sub("-" ver, "", unversioned)
+        if (unversioned != path) link("both", "share/nvidia/" unversioned, path)
+        next
+    }
+    type == "WINE_LIB" && arch == "64" { file("64", path, "lib/nvidia/wine/" path); next }
+' "$WORK/manifest" > "$WORK/plan"
+bad=$(grep '^X ' "$WORK/plan" | head -n 1)
+[ -z "$bad" ] || die "NVIDIA's manifest in $RUN has an entry that is not accepted (${bad#X })"
+grep -q '^F 64 .* lib/libGLX_nvidia\.so\.' "$WORK/plan" || die "NVIDIA's manifest in $RUN lists no libGLX_nvidia"
+# The 32-bit part, if glibc-compat has one and the installer too.
+NV32=$WITH32
+if [ "$WITH32" -eq 1 ] && ! grep -q '^F 32 .* lib/libGLX_nvidia\.so\.' "$WORK/plan"; then
+    NV32=0
+    warn "NVIDIA's installer $RUN has no 32-bit libraries; only the 64-bit ones are set up"
+fi
+LIBS=$LIB64
+[ "$NV32" -eq 0 ] || LIBS="$LIB64 $LIB32"
+
+awk -v w32="$NV32" '$1 == "F" && ($2 != "32" || w32 == 1) { print $3 }' "$WORK/plan" | sort -u > "$WORK/members"
+tail -n +"$skip" "$RUN" | untar -xf - -C "$WORK/x" -T "$WORK/members" || die "cannot unpack $RUN"
+
+while read -r kind arch a b c; do
+    case $arch in
+        both) dirs="64 32" ;;
+        *) dirs=$arch ;;
+    esac
+    for d in $dirs; do
+        [ "$d" = 64 ] || [ "$NV32" -eq 1 ] || continue
+        case $kind in
+            F)
+                [ -f "$WORK/x/$a" ] && [ ! -L "$WORK/x/$a" ] || die "$a in $RUN is not a regular file"
+                mkdir -p "$WORK/$d/$(dirname "$b")"
+                # a file both trees get is copied, any other one moved
+                if [ "$arch" = both ]; then
+                    cp "$WORK/x/$a" "$WORK/$d/$b"
+                else
+                    mv "$WORK/x/$a" "$WORK/$d/$b"
+                fi
+                chmod "$c" "$WORK/$d/$b"
+                ;;
+            L)
+                mkdir -p "$WORK/$d/$(dirname "$a")"
+                ln -s "$b" "$WORK/$d/$a"
+                ;;
+        esac
+    done
+done < "$WORK/plan"
+
+# The trees may hold only files, directories and symlinks of the kinds the
+# plan allows; in the end ("final") no symlink may dangle.
+tree_check() { # [final]
+    bad=$(find "$WORK/64" "$WORK/32" ! -type f ! -type d ! -type l -print | head -n 1)
+    [ -z "$bad" ] || die "$bad is neither a file, a directory nor a symlink"
+    bad=$(find "$WORK/64" "$WORK/32" -type f \( -perm -4000 -o -perm -2000 -o -perm -0020 -o -perm -0002 \) -print | head -n 1)
+    [ -z "$bad" ] || die "$bad has unsafe permissions"
+    bad=$(find "$WORK/64" "$WORK/32" -type l | while IFS= read -r l; do
+        t=$(readlink "$l")
+        n=${t#../}
+        case $n in
+            '' | */* | [.-]* | *[!A-Za-z0-9._+-]*)
+                echo "$l -> $t"
+                break
+                ;;
+        esac
+        if [ "${1:-}" = final ] && [ ! -e "$l" ]; then
+            echo "$l -> $t (dangling)"
+            break
+        fi
+    done)
+    [ -z "$bad" ] || die "unexpected symlink $bad"
+    if [ "$(id -u)" -eq 0 ]; then
+        bad=$(find "$WORK/64" "$WORK/32" \( ! -user 0 -o ! -group 0 \) -print | head -n 1)
+        [ -z "$bad" ] || die "$bad is not owned by root:root"
+    fi
+}
+tree_check
+# NVIDIA's manifest leaves out some soname links (libnvidia-egl-wayland.so.1,
+# for one, which an EGL manifest names). glibc's ldconfig reports the
+# DT_SONAME of every library (-X: without creating links, which it would do
+# wherever a soname points); a soname that is not one of NVIDIA's library
+# names is refused, the others get their link unless the manifest made one.
+for d in 64 32; do
+    [ -d "$WORK/$d/lib" ] || continue
+    "$OWN/bin/ldconfig.real" -n -X -v "$WORK/$d/lib" > "$WORK/sonames" 2>&1 ||
+        die "ldconfig failed in $WORK/$d/lib"
+    awk '
+        function plain(n) { return n ~ /^[A-Za-z0-9_+][A-Za-z0-9._+-]*$/ }
+        function nvlib(n) {
+            return n ~ /^lib(nvidia-[A-Za-z0-9_+-]+|cuda|cudadebugger|nvcuvid|nvoptix|GLX_nvidia|EGL_nvidia|GLESv1_CM_nvidia|GLESv2_nvidia|vdpau_nvidia|glxserver_nvidia)\.so(\.[0-9]+)*$/
+        }
+        /^\t/ {
+            if ($2 != "->" || !nvlib($1) || !plain($3)) { print "X " $1 " " $2 " " $3; next }
+            if ($1 != $3) print "L " $1 " " $3
+        }
+    ' "$WORK/sonames" > "$WORK/links"
+    bad=$(grep '^X ' "$WORK/links" | head -n 1)
+    [ -z "$bad" ] || die "a library in $RUN has an unexpected soname (${bad#X })"
+    while read -r kind so file; do
+        [ -f "$WORK/$d/lib/$file" ] && [ ! -L "$WORK/$d/lib/$file" ] || continue
+        [ ! -e "$WORK/$d/lib/$so" ] && [ ! -L "$WORK/$d/lib/$so" ] || continue
+        ln -s "$file" "$WORK/$d/lib/$so"
+    done < "$WORK/links"
+done
+tree_check final
+[ -e "$WORK/64/lib/libGLX_nvidia.so.0" ] || die "the unpacked tree lacks lib/libGLX_nvidia.so.0"
+if [ -s "$WORK/LICENSE" ]; then
+    chmod 644 "$WORK/LICENSE"
+else
+    rm -f "$WORK/LICENSE"
+fi
+
+# Removing the previous version must not stop halfway and the new one must
+# fit in, so before anything is removed: every recorded nvidia-* tree holds
+# only recorded paths, nvidia.conf is as update-nvidia wrote it, and the
+# shared GL directories the new trees need are real directories or absent.
+if [ -e "$STATE/files" ] || [ -e "$STATE/files.new" ]; then
+    cat "$STATE/files" "$STATE/files.new" 2>/dev/null | LC_ALL=C sort -u > "$WORK/recorded" ||
+        die "cannot read the record in $STATE"
+    grep -E '^/usr/lib/(x86_64|i386)-linux-gnu/GL/nvidia-[0-9][0-9-]*$' "$WORK/recorded" |
+        while IFS= read -r tree; do
+            [ -d "$ROOT$tree" ] && [ ! -L "$ROOT$tree" ] || continue
+            (cd "$ROOT$tree" && find .) | while IFS= read -r p; do printf '%s\n' "$tree${p#.}"; done
+        done | LC_ALL=C sort > "$WORK/present"
+    foreign=$(LC_ALL=C comm -23 "$WORK/present" "$WORK/recorded" | head -n 1)
+    [ -z "$foreign" ] || die "$ROOT$foreign was not created by update-nvidia; remove it first"
+fi
+if [ -e "$CONF" ] || [ -L "$CONF" ]; then
+    [ -f "$CONF" ] && [ ! -L "$CONF" ] && head -n 1 "$CONF" | grep -q "$CONF_HEADER_RE" ||
+        die "$CONF was changed; remove it first"
+fi
+for lib in $LIBS; do
+    [ -d "$lib/GL" ] && [ ! -L "$lib/GL" ] || die "$lib/GL is not a directory"
+    d=64
+    [ "$lib" = "$LIB64" ] || d=32
+    for m in $MERGE_DIRS; do
+        [ -d "$WORK/$d/$m" ] || continue
+        p=$lib/GL
+        for part in $(echo "$m" | tr / ' '); do
+            p=$p/$part
+            if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then
+                die "$p is not a directory"
+            fi
+        done
+    done
+done
+
+# --- install ------------------------------------------------------------------
+# The previous version goes first, then the new trees move into place. Every
+# path is recorded before it is created.
+KEEPING=
+if has_record; then
+    remove_recorded
+fi
+for p in "$DEST64" "$CONF" "$DEST32"; do
+    [ "$p" != "$DEST32" ] || [ "$NV32" -eq 1 ] || continue
+    [ ! -e "$p" ] && [ ! -L "$p" ] ||
+        die "$p could not be removed: it holds files that update-nvidia did not create"
+done
+mkdir -p "$STATE"
+: > "$STATE/files.new"
+install_tree() { # <work tree> <destination>
+    (cd "$1" && find .) | while IFS= read -r p; do record "$2${p#.}"; done
+    mv "$1" "$2"
+}
+install_tree "$WORK/64" "$DEST64"
+[ "$NV32" -eq 0 ] || install_tree "$WORK/32" "$DEST32"
+
+# Link the manifests into the shared GL directories, as flatpak's merge-dirs
+# do. A name that is there already (from Mesa) stays; a link into some
+# nvidia-* tree is a leftover and is replaced.
+for lib in $LIBS; do
+    tree=$lib/GL/nvidia-$VD
+    for m in $MERGE_DIRS; do
+        [ -d "$tree/$m" ] || continue
+        up=$(echo "$m" | sed 's|[^/][^/]*|..|g')
+        d=$lib/GL
+        for part in $(echo "$m" | tr / ' '); do
+            d=$d/$part
+            [ -d "$d" ] && [ ! -L "$d" ] && continue
+            [ ! -e "$d" ] && [ ! -L "$d" ] || die "$d is not a directory"
+            record "$d"
+            mkdir "$d"
+        done
+        for f in "$tree/$m"/*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            b=${f##*/}
+            [ "$m/$b" != vulkan/icd.d/nvidia_icd.json ] || [ "$skip_icd" -eq 0 ] || continue
+            link=$lib/GL/$m/$b
+            if [ -L "$link" ]; then
+                case $(readlink "$link") in
+                    */nvidia-[0-9]*/*) rm -f "$link" ;;
+                    *) continue ;;
+                esac
+            elif [ -e "$link" ]; then
+                continue
+            fi
+            record "$link"
+            ln -s "$up/nvidia-$VD/$m/$b" "$link"
+        done
+    done
+done
+
+record "$CONF"
+{
+    echo "# glibc-compat: NVIDIA $V userspace, set up by update-nvidia"
+    echo "${DEST64#"$ROOT"}/lib"
+    [ "$NV32" -eq 0 ] || echo "${DEST32#"$ROOT"}/lib"
+} > "$CONF"
+mv -f "$STATE/files.new" "$STATE/files"
+echo "$SOURCE" > "$STATE/source"
+echo "$SETUP" > "$STATE/setup"
+[ ! -f "$WORK/LICENSE" ] || mv -f "$WORK/LICENSE" "$STATE/LICENSE"
+echo "$V" > "$STATE/version"
+rm -rf "$WORK"
+WORK=
+# Neither this installer nor any other in the cache is needed any more.
+clear_cache
+say "set up NVIDIA's userspace $V for glibc programs ($( [ "$NV32" -eq 1 ] && echo '64- and 32-bit' || echo '64-bit'))"
+rebuild_cache

@@ -1,0 +1,6 @@
+#!/bin/sh
+# glibc-compat is being removed: take away NVIDIA's userspace that
+# update-nvidia set up, which no package owns (apk removes ld.so.cache with
+# the package, so it is not rebuilt).
+[ -x /usr/lib/glibc-compat/libexec/update-nvidia ] || exit 0
+exec /usr/lib/glibc-compat/libexec/update-nvidia --remove --no-ld-cache

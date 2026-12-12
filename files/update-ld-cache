@@ -1,0 +1,74 @@
+#!/bin/sh
+# update-ld-cache — rebuild glibc-compat's ld.so.cache (/etc/ld.so.cache).
+#
+# glibc-compat's apk trigger runs this after update-nvidia, and update-nvidia
+# runs it after it sets up or removes NVIDIA's userspace, whose library
+# directories it registers in /usr/lib/glibc-compat/ld.so.conf.d. The new
+# cache replaces the current one only if every entry is a glibc library: both
+# the path and the file it resolves to must lie in /usr/lib/x86_64-linux-gnu
+# or /usr/lib/i386-linux-gnu.
+set -eu
+umask 022
+
+OWN=/usr/lib/glibc-compat
+LDCONFIG=$OWN/bin/ldconfig.real
+CACHE=$OWN/ld.so.cache
+LIB64=/usr/lib/x86_64-linux-gnu
+LIB32=/usr/lib/i386-linux-gnu
+# glibc's ldconfig always saves an auxiliary cache here (creating the
+# directory if needed); it only speeds up later ldconfig runs. On a musl
+# system nothing else uses it, so it is removed after every run.
+AUX=/var/cache/ldconfig
+
+die() {
+    echo "update-ld-cache: $*" >&2
+    exit 1
+}
+
+[ -x "$LDCONFIG" ] || die "$LDCONFIG is missing"
+# One run at a time, so that no run takes another's temporary file for the
+# leftover of a killed one. (update-nvidia, which runs this script, holds a
+# lock on /usr/lib/glibc-compat itself; this one is on ld.so.conf.d.)
+command -v flock >/dev/null 2>&1 || die "flock is needed"
+exec 8<"$OWN/ld.so.conf.d"
+flock -w 600 8 || die "cannot lock $OWN/ld.so.conf.d: another update-ld-cache has been running for 10 minutes, or flock failed"
+# Temporary files of a run that was killed outright.
+rm -f "$OWN"/.ld.so.cache.?????? "$OWN"/.ld.so.cache.??????~
+new=$(mktemp "$OWN/.ld.so.cache.XXXXXX") || die "cannot create a temporary file in $OWN"
+# ldconfig writes "<file>~" first and renames it. A signal ends the script
+# through exit, so the EXIT trap cleans up then too.
+trap 'rm -f "$new" "$new~" "$AUX/aux-cache" "$AUX/aux-cache~"; rmdir "$AUX" 2>/dev/null || :' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# -i: ignore the old auxiliary cache; -X: never create or change symlinks.
+status=0
+"$LDCONFIG" -i -X -f "$OWN/ld.so.conf" -C "$new" || status=$?
+rm -f "$AUX/aux-cache" "$AUX/aux-cache~"
+rmdir "$AUX" 2>/dev/null || :
+[ "$status" -eq 0 ] || die "ldconfig failed (exit status $status); $CACHE is unchanged"
+
+listing=$("$LDCONFIG" -p -C "$new") || die "cannot read the new cache; $CACHE is unchanged"
+paths=$(printf '%s\n' "$listing" | sed -n 's/^.* => //p')
+[ -n "$paths" ] || die "the new cache is empty; $CACHE is unchanged"
+outside=$(printf '%s\n' "$paths" | grep -v -e "^$LIB64/" -e "^$LIB32/" || :)
+if [ -z "$outside" ]; then
+    # Symlinks must not lead out of the glibc directories either (into
+    # musl's /usr/lib, for example).
+    resolved=$(printf '%s\n' "$paths" | tr '\n' '\0' | xargs -0 realpath) ||
+        die "cannot resolve every entry of the new cache; $CACHE is unchanged"
+    outside=$(printf '%s\n' "$resolved" | grep -v -e "^$LIB64/" -e "^$LIB32/" || :)
+fi
+[ -z "$outside" ] ||
+    die "refusing a cache with entries outside $LIB64 and $LIB32 (first: $(printf '%s\n' "$outside" | head -n 1)); $CACHE is unchanged"
+for want in 'libc.so.6 (libc6,x86-64)' 'libc.so.6 (libc6)'; do
+    # The 32-bit loader is only there when glibc-compat was built with i386.
+    [ "$want" != 'libc.so.6 (libc6)' ] || [ -e /usr/lib/ld-linux.so.2 ] || continue
+    printf '%s\n' "$listing" | grep -qF "$want" || die "the new cache lacks $want; $CACHE is unchanged"
+done
+
+chmod 644 "$new"
+mv -f "$new" "$CACHE"
+trap - EXIT
+echo "glibc-compat: rebuilt ld.so.cache ($(printf '%s\n' "$paths" | wc -l | tr -d ' ') entries)"
