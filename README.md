@@ -4,6 +4,36 @@ Run glibc programs **natively** on a musl system (developed on Chimera Linux):
 no container, no namespace, no wrapper. A glibc program and a musl program can
 start each other freely; each one simply uses its own C library.
 
+## Quick start (Chimera Linux)
+
+```sh
+# tools
+doas apk add git flatpak bubblewrap curl llvm-clang llvm-lld llvm-binutils
+# the flatpak runtimes the package is assembled from
+flatpak install --user flathub org.gnome.Platform//51 \
+    org.freedesktop.Platform.GL.default//26.08 \
+    org.freedesktop.Platform.Compat.i386//26.08 \
+    org.freedesktop.Platform.GL32.default//26.08
+# build (as your normal user) and install
+git clone https://github.com/JOCKER3201/glibc-compat && cd glibc-compat
+./build.sh && ./package-apk.sh
+doas apk add --allow-untrusted build/glibc-compat-*.apk
+```
+
+- NVIDIA: nothing to do. On a machine with NVIDIA's proprietary driver the
+  installation downloads NVIDIA's installer of that driver version and sets
+  up its userspace for glibc programs, and every driver update does it again
+  (see "NVIDIA" below).
+- Optional, installed the same way before `./build.sh`:
+  `org.gnome.Platform.Locale//51` (glibc locales for your languages),
+  `org.freedesktop.Platform.codecs-extra//26.08-extra` (more codecs),
+  `org.freedesktop.Platform.VAAPI.nvidia//26.08` (VA-API on NVIDIA GPUs) and
+  the app `ca.desrt.dconf-editor` (its dconf module lets glibc GTK programs
+  follow the desktop's settings).
+- Remove: `doas apk del glibc-compat`.
+
+The rest of this file explains how it works and what to expect.
+
 ## How it works
 
 Every dynamically linked program names its loader in its ELF header
