@@ -21,9 +21,10 @@ doas apk add --allow-untrusted build/glibc-compat-*.apk
 ```
 
 - NVIDIA: nothing to do. On a machine with NVIDIA's proprietary driver the
-  installation downloads NVIDIA's installer of that driver version and sets
-  up its userspace for glibc programs, and every driver update does it again
-  (see "NVIDIA" below).
+  installation takes NVIDIA's installer of that driver version (from its
+  cache, a directory listed in `/etc/glibc-compat/nvidia-installer-dirs` or a
+  download) and sets up its userspace for glibc programs, and every driver
+  update does it again (see "NVIDIA" below).
 - Optional, installed the same way before `./build.sh`:
   `org.gnome.Platform.Locale//51` (glibc locales for your languages),
   `org.freedesktop.Platform.codecs-extra//26.08-extra` (more codecs),
@@ -98,18 +99,19 @@ NVIDIA's userspace for glibc programs comes from NVIDIA, on the machine
 that uses it. `/usr/lib/glibc-compat/libexec/update-nvidia` finds the
 NVIDIA driver by the library that its userspace package installs and names
 after the driver version (`/usr/lib/libGLX_nvidia.so.620.70.06` from
-`nvidia620-libs`, for one). It downloads NVIDIA's installer of exactly that
-version, `NVIDIA-Linux-x86_64-<version>.run` (about 525 MB), from
-`download.nvidia.com` into `/var/cache/glibc-compat`, checks it against the
-SHA-256 sum NVIDIA publishes next to it and unpacks the glibc libraries,
+`nvidia620-libs`, for one). It needs NVIDIA's installer of exactly that
+version, `NVIDIA-Linux-x86_64-<version>.run` (about 525 MB), and looks for it
+before it downloads it (see below). It
+checks the installer against the SHA-256 sum NVIDIA publishes next to it and
+unpacks the glibc libraries,
 64- and 32-bit and unmodified, into `GL/nvidia-X-Y-Z` of both library
 directories: the same files in the same layout as flatpak's
 `GL.nvidia-X-Y-Z` and `GL32.nvidia-X-Y-Z` extensions, which flathub builds
 from the same installer (`test/nvidia-check.sh` compares the two). It links
 their manifests (Vulkan, EGL, GBM, OpenCL) into the shared `GL`
 directories as flatpak's merge directories do, registers the library
-directories in `/usr/lib/glibc-compat/ld.so.conf.d/nvidia.conf`, rebuilds
-the cache and deletes the installer. Every path is recorded in
+directories in `/usr/lib/glibc-compat/ld.so.conf.d/nvidia.conf` and rebuilds
+the cache. Every path is recorded in
 `/usr/lib/glibc-compat/nvidia/files` before it is created, next to the
 version, the installer's URL and checksum and NVIDIA's license, so a driver
 update or removal takes exactly those paths away, also after an interrupted
@@ -136,15 +138,35 @@ kernel module only until the reboot into the new driver. Run
 `update-nvidia` as root to try again. glibc-compat's pre-deinstall script
 removes NVIDIA's userspace and the download cache.
 
+`update-nvidia` takes the installer of the needed version from the first of:
+
+1. `/var/cache/glibc-compat`. After a setup it keeps the installer it used
+   there with its checksum (and nothing else), so a repair, for example after
+   a library was deleted, needs no download. An installer put there by hand
+   together with its `.sha256sum` is used the same way.
+2. The directories listed in `/etc/glibc-compat/nvidia-installer-dirs`, one
+   absolute path per line, and their subdirectories one level down. A cports
+   checkout that builds the NVIDIA driver package keeps the installer in
+   `sources/<package>-<version>/`, so listing its `sources` directory spares
+   the second download. A file found there is used only when it matches the
+   SHA-256 sum NVIDIA publishes for it, which needs the network; it is
+   checked where it lies, copied into the cache and checked again. The file
+   lists no directory by default, and apk keeps a changed one on upgrades.
+3. A download from `download.nvidia.com`.
+
 Without network, put the installer and its `.sha256sum`, both from
 `https://download.nvidia.com/XFree86/Linux-x86_64/<version>/`, into
 `/var/cache/glibc-compat` before installing, or run
 `update-nvidia --run=FILE`, which copies FILE into that directory first and
 checks it against `FILE.sha256sum` when that is there (and warns when it is
-not). The directory is emptied once NVIDIA's userspace is set up; without
-a driver, only what `update-nvidia` downloaded itself goes. `update-nvidia --version=X.Y.Z` sets up another version once; the
-trigger follows the installed driver again the next time it runs.
-`update-nvidia --remove` removes everything it set up.
+not). A file from a listed directory is not used without network: nothing
+would vouch for it, and other users may be able to write there.
+
+Without a driver, what `update-nvidia` put into the cache itself goes.
+`update-nvidia --version=X.Y.Z` sets up another version once; the trigger
+follows the installed driver again the next time it runs.
+`update-nvidia --remove` removes everything it set up, the cached installer
+included.
 
 `ld.so.conf` includes `ld.so.conf.d` first, so NVIDIA's libraries take
 precedence over Mesa's the way flatpak orders its GL extensions.
@@ -350,10 +372,12 @@ was built for, which a musl system happens to leave empty.
 - Nothing is installed in `/usr/bin`, `/usr/sbin`, `/usr/share` (except the
   license file of the cports package), `/usr/include` or `/etc/profile.d`;
   no `/etc/ld.so.conf` or environment files (the only loader configuration,
-  `/etc/ld.so.preload`, is read by glibc alone); no D-Bus, desktop, udev or
-  polkit files. `update-nvidia` writes only below the two `GL` directories
-  and `/usr/lib/glibc-compat`, and downloads into `/var/cache/glibc-compat`,
-  which it empties afterwards.
+  `/etc/ld.so.preload`, is read by glibc alone; the other file in `/etc` of
+  its own, `/etc/glibc-compat/nvidia-installer-dirs`, by `update-nvidia`
+  alone); no D-Bus, desktop, udev or polkit files. `update-nvidia` writes
+  only below the two `GL` directories
+  and `/usr/lib/glibc-compat`, and into `/var/cache/glibc-compat`, where it
+  keeps only the installer of the version set up, with its checksum.
 - `package-apk.sh` builds the package with `apk mkpkg` and explicit metadata
   only (no automatic `so:` provides that could make apk think a glibc library
   satisfies a musl package), records every file as root:root and refuses to
@@ -378,7 +402,10 @@ fontconfig, OpenSSL and p11-kit trust, Vulkan, locales, the old libcrypt API
 of `libcrypt.so.1` in both ABIs (`test/libcrypt-check.c`, known answers),
 `libfuse.so.2` (loads, is FUSE 2.9, names `/usr/bin/fusermount` as its
 helper, which has to be the setuid `fusermount3`) and the private tools.
-`--apps` adds a 30-second GUI smoke test of the Epic Games Launcher (WebKit).
+`--apps` adds a 30-second GUI smoke test of a glibc GUI program, ideally a
+WebKit-based one. Which program, and which extra musl and glibc programs to
+check on a given machine, is set in `test/local.conf`, which git ignores (the
+variables are described at the top of `test/sandbox-check.sh`).
 `--appimage=FILE` mounts a classic AppImage with the tree's `libfuse.so.2`,
 checks that its runtime loaded that very file, and unmounts it again
 (`test/appimage-mount.py`, which gives up after a minute and cleans up
@@ -460,12 +487,13 @@ glibc-run (an older namespace-based launcher): a running glibc-run namespace
 would see `/usr/lib` change underneath it. Then, as root:
 
 ```sh
-apk add --allow-untrusted glibc-compat-<version>.apk
+apk add --allow-untrusted glibc-compat-<version>-r<release>.apk
 apk del glibc-compat
 ```
 
-On a machine with NVIDIA's driver the installation downloads NVIDIA's
-installer (see "NVIDIA" above), and so does every driver update.
+On a machine with NVIDIA's driver the installation takes NVIDIA's installer
+from the cache, a listed directory or a download (see "NVIDIA" above), and
+so does every driver update.
 
 Versions start over at 0.0.1 with the published packages. The earlier
 development builds (0.1.0 to 0.2.4) compare as newer, so apk never replaces
@@ -478,7 +506,7 @@ versions satisfy first. Where the development builds' `glibc-compat-nvidia`
 is installed, remove it in the same transaction:
 
 ```sh
-apk add --allow-untrusted glibc-compat-<version>.apk '!glibc-compat-nvidia'
+apk add --allow-untrusted glibc-compat-<version>-r<release>.apk '!glibc-compat-nvidia'
 ```
 
 ### As a cports template
@@ -569,8 +597,10 @@ stages the tree elsewhere for inspection or packaging.
   `: > ~/.glibc-run/runtime/etc/ld.so.preload`.
 - **NVIDIA:** installing glibc-compat and every update of the NVIDIA driver
   package download NVIDIA's installer (about 525 MB) during the apk
-  transaction. glibc programs get the new driver version at the same time as
-  the host's userspace, so both need the reboot into the new kernel module.
+  transaction, unless `update-nvidia` finds it first (see "NVIDIA"). The
+  cache then keeps it, about 525 MB on disk.
+  glibc programs get the new driver version at the same time as the host's
+  userspace, so both need the reboot into the new kernel module.
 - **apk audit** lists `/usr/lib/glibc-compat/ld.so.cache` as changed (the
   trigger rebuilt it on purpose) and, with `--system`, NVIDIA's userspace
   as files that no package owns (`update-nvidia` set them up).

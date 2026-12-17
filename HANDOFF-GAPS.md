@@ -5,7 +5,7 @@ below. The G1 fix of 0.2.1 broke launchers that pass `LD_PRELOAD` on through
 env; that is fixed in 0.2.2 (see "Regression after 0.2.1"). Found on
 2026-11-19 against glibc-compat 0.2.0, while checking
 whether a musl build of MangoHud can coexist with the glibc build. Every gap
-below was reproduced on the live system; the script is in the appendix. G5
+below was reproduced on a live system; the script is in the appendix. G5
 was added later the same day and is the most severe.
 
 ## Resolution (0.2.1)
@@ -55,22 +55,22 @@ search by function name.
 
 ## Regression after 0.2.1: env (fixed in 0.2.2)
 
-Found on 2026-11-19 at 15:13 on the live system. Cyberpunk 2077, started from
-Steam with the launch option `PROTON_LOG=1 ~/.bin/cyberpunk2077 %command%`,
-exited at once with status 127; Steam's console log has the musl loader's
-"Error relocating .../steamrt64/gameoverlayrenderer.so: dlvsym: symbol not
-found". With `LD_PRELOAD=""` in front it started. Under 0.2.0 the same
-launch option worked (last at 11:08 that day).
+Found on a live system. A game started from Steam with a launch option that
+runs a wrapper script (`PROTON_LOG=1 /path/to/wrapper %command%`) exited at
+once with status 127; Steam's console log has the musl loader's "Error
+relocating .../steamrt64/gameoverlayrenderer.so: dlvsym: symbol not found".
+With `LD_PRELOAD=""` in front it started. Under 0.2.0 the same launch option
+worked.
 
 The chain: Steam runs `/bin/sh -c` with its overlay in `LD_PRELOAD`;
 glibc-compat's sh takes over and, since the G1 fix, keeps the overlay from
-there on (0.2.0 dropped it at this point). `~/.bin/cyberpunk2077`
+there on (0.2.0 dropped it at this point). The wrapper script
 (`#!/bin/bash`) runs under the glibc bash, and so does `mangohud`
 (`#!/bin/sh`), which ends in `exec env MANGOHUD=1 LD_PRELOAD="${LD_PRELOAD}"
 "$@"`. env is a musl program: the handoff library filters env's own
 environment, but env sets `LD_PRELOAD` again from its arguments, overlay
-included, and runs `~/.bin/modules/wayland` (`#!/bin/bash`) with the musl
-bash, which dies of the overlay. gamemoderun ends in the same kind of
+included, and runs the next script of the chain (`#!/bin/bash`) with the
+musl bash, which dies of the overlay. gamemoderun ends in the same kind of
 `exec env LD_PRELOAD=...` line.
 
 Fix: env that runs a program is replaced the way the shell is, by
@@ -107,10 +107,10 @@ the system env fails with exit status 126.
 Checked by reproducing the launch chain in a sandbox with the real overlay.
 0.2.1 gives the same errors as Steam's log. 0.2.0 starts the game, but the
 overlay never reaches it. 0.2.2 starts it, and the glibc programs at the end
-get both the overlay and MangoHud's shim. All 63 Steam launch options on the
-machine (8 of them empty; 42 distinct) were run in a read-only sandbox with
-the overlay and without `LD_PRELOAD=""`. 11 of them fail under 0.2.1 with the
-loader error, plus `mangohud gamemoderun` when a stand-in replaces the
+get both the overlay and MangoHud's shim. The Steam launch options of a real
+game library were run in a read-only sandbox with the overlay and without
+`LD_PRELOAD=""`. About a quarter of the distinct ones fail under 0.2.1 with
+the loader error, plus `mangohud gamemoderun` when a stand-in replaces the
 uninstalled gamemoderun, and all of them work under 0.2.2. None works under
 0.2.1 and fails under 0.2.2. New checks in `test/sandbox-check.sh` cover
 this, with `test/dlsym-forwarder.c` standing in for the overlay (it also
@@ -129,7 +129,7 @@ entries below it, as it already did with glibc-compat's bash.
 
 ## Ground rules the handoff library works with
 
-These were verified on this machine and explain why each gap is fatal rather
+These were verified on a live system and explain why each gap is fatal rather
 than cosmetic:
 
 - An `LD_PRELOAD` entry that names the **other** C library's library by an
@@ -161,16 +161,16 @@ than cosmetic:
 | G3 | musl entries reach glibc children unfiltered (the `T_PASS` path) | a glibc child dies (127) | low (design) |
 | G4 | the test suite covers none of the entry kinds above | regressions go unnoticed | - |
 
-G1 to G3 have no known trigger on this machine today. Steam's overlay entries
-are glibc libraries that link `libc.so.6` directly. The MangoHud dual install
-(`~/.git/mangohud-dual`) puts its musl library behind a `$LIB` path, which
-stays harmless in all three cases. These three were reproduced synthetically.
+G1 to G3 had no known trigger on the test system. Steam's overlay entries
+are glibc libraries that link `libc.so.6` directly. A MangoHud dual install
+(its musl and glibc libraries side by side) puts its musl library behind a
+`$LIB` path, which stays harmless in all three cases. These three were reproduced synthetically.
 
 G5 has a real trigger: MangoHud's OpenGL shim in `LD_PRELOAD`, as set by
-`mangohud %command%` in Steam launch options. It is masked today only because
-the installed `/usr/bin/mangohud` names a shim path that does not exist. The
-MangoHud dual install keeps the glibc OpenGL preload switched off until a
-probe at install time shows that G5 is fixed.
+`mangohud %command%` in Steam launch options. On the test system it was
+masked only because the installed `/usr/bin/mangohud` named a shim path that
+did not exist. A MangoHud dual install can keep the glibc OpenGL preload
+switched off until a probe at install time shows that G5 is fixed.
 
 ## G5: the real functions are looked up through an interposable `dlsym`
 
@@ -201,8 +201,8 @@ difference:
 
 **Evidence** (shim: the Flathub extension
 `org.freedesktop.Platform.VulkanLayer.MangoHud` 25.08, MangoHud v0.8.4, at
-`~/.local/share/flatpak/runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/x86_64/25.08/active/files/lib/x86_64-linux-gnu/libMangoHud_shim.so`,
-or its copy in `~/.git/mangohud-dual/build/stage/glibc/`):
+`~/.local/share/flatpak/runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/x86_64/25.08/active/files/lib/x86_64-linux-gnu/libMangoHud_shim.so`
+in a per-user flatpak installation, or a copy of it):
 
 ```
 $ LD_DEBUG=bindings LD_PRELOAD=$SHIM /usr/lib/glibc-compat/bin/getopt --version 2>&1 | grep "normal symbol .dlsym"
@@ -382,8 +382,8 @@ equivalent of `/etc/ld.so.preload`.
    musl": never put a musl library into `LD_PRELOAD` by a plain absolute
    path. Use either a bare file name (each loader searches only its own
    directories), or a path containing `$LIB` (glibc expands it, musl opens it
-   literally), with the musl file in a directory literally named `$LIB`. The
-   MangoHud dual install in `~/.git/mangohud-dual` relies on the `$LIB` form.
+   literally), with the musl file in a directory literally named `$LIB`. A
+   MangoHud dual install relies on the `$LIB` form.
 
 ## G4: missing tests
 

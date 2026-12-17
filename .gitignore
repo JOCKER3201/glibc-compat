@@ -4,3 +4,5 @@
 *.apk
 # Python bytecode (would carry local paths)
 __pycache__/
+# Programs of one machine for test/sandbox-check.sh (see its header)
+/test/local.conf

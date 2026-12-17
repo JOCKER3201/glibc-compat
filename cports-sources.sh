@@ -2,7 +2,7 @@
 # cports-sources.sh — pack the tree assembled by ./build.sh as the source of
 # the cports template user/glibc-compat (a copy is in cports/ here).
 #
-# The tree comes from the flatpak runtimes installed on this machine, so
+# The tree comes from the flatpak runtimes installed on the build machine, so
 # there is nothing to download: the template takes a tarball that this script
 # writes into the source cache of cports (sources/<package>-<version>/),
 # where cbuild finds it by name and checksum. The script then prints the
@@ -21,7 +21,7 @@ DIR/sources/<package>-<version>/<package>-<version>.tar.zst and prints
 pkgver, sha256 and the dependencies for the template DIR/user/glibc-compat.
 Run ./build.sh first.
 
-  --cports=DIR          the cports checkout, for example ~/.git/cports
+  --cports=DIR          the cports checkout, for example ../cports
   -h, --help            show this help
 
 Then build the package with cbuild:

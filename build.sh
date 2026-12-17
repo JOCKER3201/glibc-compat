@@ -562,9 +562,14 @@ printf '%s\n' "# glibc-compat: directories of ld.so.cache (see libexec/update-ld
     "include /$OWN/ld.so.conf.d/*.conf" > "$LDCONF"
 cp "$SCRIPT_DIR/files/update-ld-cache" "$ROOT/$OWN/libexec/update-ld-cache"
 chmod 755 "$ROOT/$OWN/libexec/update-ld-cache"
-# NVIDIA's userspace is set up on the target machine from NVIDIA's installer.
+# NVIDIA's userspace is set up on the target machine from NVIDIA's installer,
+# which update-nvidia also looks for in the directories its configuration
+# file lists (none by default; apk keeps a changed one on upgrades).
 cp "$SCRIPT_DIR/files/update-nvidia" "$ROOT/$OWN/libexec/update-nvidia"
 chmod 755 "$ROOT/$OWN/libexec/update-nvidia"
+mkdir -p "$ROOT/etc/glibc-compat"
+cp "$SCRIPT_DIR/files/nvidia-installer-dirs" "$ROOT/etc/glibc-compat/nvidia-installer-dirs"
+chmod 644 "$ROOT/etc/glibc-compat/nvidia-installer-dirs"
 
 NVCONF=
 if [ -n "$NV_NAME" ]; then
@@ -843,6 +848,7 @@ fi
 bad=$(cd "$ROOT" && find . -mindepth 1 | sed 's|^\./||' | while IFS= read -r p; do
     case $p in
         etc | etc/ld.so.cache | etc/ld.so.preload | \
+            etc/glibc-compat | etc/glibc-compat/nvidia-installer-dirs | \
             etc/pki | etc/pki/tls | etc/pki/tls/cert.pem | etc/pki/tls/certs | \
             etc/pki/ca-trust | etc/pki/ca-trust/source | etc/pki/ca-trust/source/anchors | \
             etc/pki/ca-trust/source/anchors/host-ca-bundle.crt | \
@@ -906,10 +912,8 @@ if [ -n "$NV_NAME" ]; then
 fi
 
 # --- metadata ------------------------------------------------------------------
-# One time stamp for both packages, so a pair from one build is recognisable.
-stamp=$(date -u '+%Y%m%d%H%M %Y-%m-%dT%H:%MZ')
-STAMP=${stamp% *}
-ASSEMBLED=${stamp#* }
+# One time stamp for both trees, so a pair from one build is recognisable.
+ASSEMBLED=$(date -u '+%Y-%m-%dT%H:%MZ')
 {
     echo "glibc-compat $VERSION, assembled $ASSEMBLED"
     echo "$GNOME_REF $(commit_of "$GNOME_REF")"
@@ -921,7 +925,9 @@ ASSEMBLED=${stamp#* }
     echo "runtime-branch $FD_BRANCH"
 } > "$ROOT/$OWN/buildinfo"
 
-PKGVER="${VERSION}_p$STAMP"
+# The package version is the project's; its release number (-rN) is the
+# pkgrel of the cports template, which package-apk.sh reads too.
+PKGVER=$VERSION
 {
     echo "PKGNAME='glibc-compat'"
     echo "PKGVER='$PKGVER'"

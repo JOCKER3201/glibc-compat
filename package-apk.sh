@@ -17,7 +17,9 @@ usage() {
     cat <<'EOF'
 Usage: ./package-apk.sh [--outdir=DIR] [--sign-key=KEYFILE]
 
-Builds build/glibc-compat-<version>.apk from build/root (run ./build.sh first).
+Builds build/glibc-compat-<version>-r<release>.apk from build/root (run
+./build.sh first); the release number is the pkgrel of the cports template in
+cports/user/glibc-compat.
 
 glibc-compat conflicts with gcompat (both provide the glibc loader path) and
 with glibc-compat-nvidia (the separate NVIDIA package of older releases,
@@ -35,7 +37,7 @@ Options:
   -h, --help           Show this help.
 
 Install on Chimera Linux (as root):
-  apk add --allow-untrusted build/glibc-compat-<version>.apk
+  apk add --allow-untrusted build/glibc-compat-<version>-r<release>.apk
 Remove:
   apk del glibc-compat
 EOF
@@ -86,10 +88,11 @@ package() { # <tree> <pkginfo> [extra apk mkpkg arguments...]
     special=$(find "$tree" ! -type l \( -perm -4000 -o -perm -2000 -o -perm -0020 -o -perm -0002 \))
     [ -z "$special" ] || die "setuid/setgid or group/world-writable entries in $tree: $special"
 
-    output="$OUTDIR/$PKGNAME-$PKGVER.apk"
+    version=$PKGVER-r$PKGREL
+    output="$OUTDIR/$PKGNAME-$version.apk"
     set -- \
         --info name:"$PKGNAME" \
-        --info version:"$PKGVER" \
+        --info version:"$version" \
         --info description:"$PKGDESC" \
         --info arch:x86_64 \
         --info license:"custom:multiple" \
@@ -121,9 +124,12 @@ for f in update-ld-cache update-nvidia; do
     [ -x "$BUILD/root/$OWN/libexec/$f" ] || die "build/root has no $OWN/libexec/$f — run ./build.sh again"
 done
 TEMPLATE="$SCRIPT_DIR/cports/user/glibc-compat"
-for f in glibc-compat.trigger glibc-compat.pre-deinstall; do
+for f in glibc-compat.trigger glibc-compat.pre-deinstall template.py; do
     [ -f "$TEMPLATE/$f" ] || die "$TEMPLATE/$f is missing"
 done
+# The release number of the package, the same as the template's.
+PKGREL=$(sed -n 's/^pkgrel = \([0-9][0-9]*\)$/\1/p' "$TEMPLATE/template.py")
+[ -n "$PKGREL" ] || die "$TEMPLATE/template.py has no pkgrel"
 # The trigger fires on glibc-compat's own installation and upgrades and
 # whenever a package adds or removes a file in one of these directories: the
 # library directories of ld.so.conf.d, and two that the host's NVIDIA driver

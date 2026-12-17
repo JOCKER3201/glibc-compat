@@ -4,11 +4,14 @@
 # glibc-compat carries no NVIDIA file. On a machine with NVIDIA's proprietary
 # driver (its userspace installed by a host package, which names
 # /usr/lib/libGLX_nvidia.so.<version> after the driver version), this script
-# downloads NVIDIA's installer of exactly that driver version from
-# download.nvidia.com, checks it against the SHA-256 sum NVIDIA publishes next
-# to it and unpacks the glibc userspace libraries, 64- and 32-bit and
-# unmodified, into /usr/lib/{x86_64,i386}-linux-gnu/GL/nvidia-<version>, laid
-# out like flatpak's org.freedesktop.Platform.GL{,32}.nvidia extensions.
+# takes NVIDIA's installer of exactly that driver version from its cache in
+# /var/cache/glibc-compat (which keeps the last installer it used), from a
+# directory listed in /etc/glibc-compat/nvidia-installer-dirs or, when it
+# finds none, from download.nvidia.com. It checks the installer against the
+# SHA-256 sum NVIDIA publishes next to it and unpacks the glibc userspace
+# libraries, 64- and 32-bit and unmodified, into
+# /usr/lib/{x86_64,i386}-linux-gnu/GL/nvidia-<version>, laid out like
+# flatpak's org.freedesktop.Platform.GL{,32}.nvidia extensions.
 # Their manifests are linked into the shared GL directories, their library
 # directories registered in /usr/lib/glibc-compat/ld.so.conf.d/nvidia.conf,
 # and ld.so.cache is rebuilt. Every path is recorded before it is created,
@@ -39,15 +42,26 @@ Run it as root.
   --version=X.Y.Z   Set up this driver version instead, once: the next run
                     of glibc-compat's trigger follows the installed driver
                     again.
-  --remove          Remove what an earlier run set up.
+  --remove          Remove what an earlier run set up, the cached installer
+                    included.
   --run=FILE        Use this NVIDIA installer (NVIDIA-Linux-x86_64-X.Y.Z.run)
-                    instead of downloading it, e.g. offline. It is copied
+                    instead of looking for one, e.g. offline. It is copied
                     into /var/cache/glibc-compat first and checked against
                     FILE.sha256sum if that is there.
   --no-ld-cache     Do not rebuild ld.so.cache (the caller does).
   --root=DIR        Work on a system tree under DIR (tests); ld.so.cache is
                     not rebuilt there.
   -h, --help        Show this help.
+
+Without --run, the installer of the needed version comes from the first of:
+  1. /var/cache/glibc-compat, which keeps the last installer set up (about
+     525 MB) with its checksum, so a repair needs no download;
+  2. the directories listed in /etc/glibc-compat/nvidia-installer-dirs, one
+     absolute path per line, and their subdirectories one level down (a
+     cports sources directory keeps the installer in <package>-<version>/).
+     A file found there is used only when it matches the SHA-256 sum NVIDIA
+     publishes for it, which needs the network;
+  3. a download from download.nvidia.com.
 EOF
 }
 
@@ -113,6 +127,8 @@ CONF_HEADER_RE='^# glibc-compat: NVIDIA .* set up by update-nvidia$'
 CACHE=$ROOT/var/cache/glibc-compat
 # names of the files in CACHE that update-nvidia downloaded or copied there
 MARK=$CACHE/.update-nvidia-downloads
+# directories to look for NVIDIA's installer in before downloading it
+DIRS_CONF=$ROOT/etc/glibc-compat/nvidia-installer-dirs
 URL_BASE=https://download.nvidia.com/XFree86/Linux-x86_64
 # merge-dirs of the org.freedesktop.Platform.GL extension point
 MERGE_DIRS="vulkan/icd.d glvnd/egl_vendor.d egl/egl_external_platform.d OpenCL/vendors lib/dri lib/d3d lib/gbm vulkan/explicit_layer.d vulkan/implicit_layer.d vdpau"
@@ -179,6 +195,14 @@ download() { # <url> <file>
     command -v curl >/dev/null 2>&1 || die "curl is needed to download NVIDIA's installer"
     curl -q -fsSL --proto =https --proto-redir =https --retry 3 --connect-timeout 30 \
         --speed-limit 10240 --speed-time 60 -o "$2" "$1"
+}
+# The SHA-256 sum NVIDIA publishes for its installer NAME of version V, into
+# RUN_FILE.sha256sum and want_sum; fails only when it cannot be downloaded.
+nvidia_sum() {
+    download "$URL_BASE/$V/$NAME.sha256sum" "$RUN_FILE.sha256sum" || return 1
+    mark_ours "$NAME.sha256sum"
+    want_sum=$(awk 'NR == 1 { print $1 }' "$RUN_FILE.sha256sum")
+    valid_sum "$want_sum" || die "unexpected checksum file from NVIDIA"
 }
 
 # The record: every path, written down before it is created.
@@ -261,10 +285,11 @@ intact() {
 }
 
 # The download cache: installers, their checksum files and partial
-# downloads. Emptied once NVIDIA's userspace is set up and by --remove;
-# without a driver, what update-nvidia put there itself goes (an installer
-# put there by hand for a driver still to come stays). In a tree without
-# /var/cache (--root), the parents this run creates go with it.
+# downloads. Once NVIDIA's userspace is set up it keeps only that installer
+# with its checksum (keep_installer); --remove empties it; without a driver,
+# what update-nvidia put there itself goes (an installer put there by hand
+# for a driver still to come stays). In a tree without /var/cache (--root),
+# the parents this run creates go with it.
 CACHE_PARENTS=
 make_cache() {
     for d in "$ROOT/var" "$ROOT/var/cache"; do
@@ -298,6 +323,61 @@ clear_downloads() {
         rm -f "$MARK"
     fi
     rmdir "$CACHE" 2>/dev/null || :
+}
+# After a setup: the installer just used stays with its checksum, for a
+# repair without a new download, and counts as update-nvidia's own from then
+# on (it goes with the driver); every other file goes, and so does an
+# installer without a checksum, which a later run would not take.
+keep_installer() { # <name>
+    keep=0
+    [ ! -f "$CACHE/$1" ] || [ ! -f "$CACHE/$1.sha256sum" ] || keep=1
+    for f in "$CACHE"/NVIDIA-Linux-x86_64-*.run "$CACHE"/NVIDIA-Linux-x86_64-*.run.part \
+        "$CACHE"/NVIDIA-Linux-x86_64-*.run.sha256sum; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        if [ "$keep" -eq 1 ]; then
+            case ${f##*/} in "$1" | "$1.sha256sum") continue ;; esac
+        fi
+        rm -f "$f"
+    done
+    if [ "$keep" -eq 0 ]; then
+        rm -f "$MARK"
+        rmdir "$CACHE" 2>/dev/null || return 0
+        for d in $CACHE_PARENTS; do
+            rmdir "$d" 2>/dev/null || :
+        done
+        return 0
+    fi
+    printf '%s\n' "$1" "$1.sha256sum" > "$MARK"
+}
+
+# The installers of version V (NAME) in the directories that DIRS_CONF lists
+# and one level below them, one path per line. Lines of DIRS_CONF are
+# absolute paths; empty lines and lines starting with "#" are skipped. Only
+# regular files count, not symlinks to them.
+listed_installers() {
+    [ -f "$DIRS_CONF" ] || return 0
+    while read -r d || [ -n "$d" ]; do
+        case $d in
+            '' | '#'*) continue ;;
+            /*) ;;
+            *)
+                warn "$DIRS_CONF: not an absolute path, skipped: $d"
+                continue
+                ;;
+        esac
+        while :; do
+            case $d in
+                ?*/) d=${d%/} ;;
+                *) break ;;
+            esac
+        done
+        for c in "$ROOT$d/$NAME" "$ROOT$d"/*/"$NAME"; do
+            if [ -f "$c" ] && [ ! -L "$c" ]; then
+                printf '%s\n' "$c"
+            fi
+        done
+    done < "$DIRS_CONF"
+    return 0
 }
 
 rebuild_cache() {
@@ -458,20 +538,54 @@ else
             SOURCE="$RUN_FILE (put there by hand) sha256:$want_sum"
         fi
     else
-        say "downloading NVIDIA's driver $V installer from download.nvidia.com ..."
-        download "$URL_BASE/$V/$NAME.sha256sum" "$RUN_FILE.sha256sum" ||
-            die "cannot download $URL_BASE/$V/$NAME.sha256sum"
-        mark_ours "$NAME.sha256sum"
-        want_sum=$(awk 'NR == 1 { print $1 }' "$RUN_FILE.sha256sum")
-        valid_sum "$want_sum" || die "unexpected checksum file from NVIDIA"
-        rm -f "$RUN_FILE"
-        PART=$RUN_FILE.part
-        download "$URL_BASE/$V/$NAME" "$PART" || die "cannot download $URL_BASE/$V/$NAME"
-        [ "$(sha256_of "$PART")" = "$want_sum" ] || die "$NAME does not match NVIDIA's SHA-256 sum"
-        mv -f "$PART" "$RUN_FILE"
-        PART=
-        mark_ours "$NAME"
-        SOURCE="$URL_BASE/$V/$NAME sha256:$want_sum"
+        # The installer in a directory that DIRS_CONF lists. Other users may
+        # be able to write there, so only the sum NVIDIA publishes vouches
+        # for it: it is checked where it lies, copied (no more than its size)
+        # into the cache, which only root can change, and checked again there.
+        want_sum=
+        found=
+        list=$(listed_installers)
+        if [ -n "$list" ]; then
+            nvidia_sum || die "cannot download NVIDIA's SHA-256 sum ($URL_BASE/$V/$NAME.sha256sum) to check what ${DIRS_CONF#"$ROOT"} led to ($(printf '%s\n' "$list" | tr '\n' ' ' | sed 's/ $//')); without it none of that is used, but update-nvidia --run=FILE takes one anyway"
+            while IFS= read -r c; do
+                size=$(wc -c < "$c" | tr -d ' ') || size=
+                if [ -z "$size" ] || [ "$(sha256_of "$c")" != "$want_sum" ]; then
+                    warn "$c does not match NVIDIA's SHA-256 sum; not used"
+                    continue
+                fi
+                PART=$RUN_FILE.part
+                rm -f "$PART"
+                if (umask 077 && head -c "$size" "$c" > "$PART") &&
+                    [ "$(sha256_of "$PART")" = "$want_sum" ]; then
+                    chmod 0644 "$PART"
+                    mv -f "$PART" "$RUN_FILE"
+                    PART=
+                    mark_ours "$NAME"
+                    found=$c
+                    break
+                fi
+                rm -f "$PART"
+                PART=
+                warn "$c could not be copied unchanged; not used"
+            done <<EOF
+$list
+EOF
+        fi
+        if [ -n "$found" ]; then
+            say "using $found"
+            SOURCE="${found#"$ROOT"} (listed in ${DIRS_CONF#"$ROOT"}) sha256:$want_sum"
+        else
+            say "downloading NVIDIA's driver $V installer from download.nvidia.com ..."
+            [ -n "$want_sum" ] || nvidia_sum || die "cannot download $URL_BASE/$V/$NAME.sha256sum"
+            rm -f "$RUN_FILE"
+            PART=$RUN_FILE.part
+            download "$URL_BASE/$V/$NAME" "$PART" || die "cannot download $URL_BASE/$V/$NAME"
+            [ "$(sha256_of "$PART")" = "$want_sum" ] || die "$NAME does not match NVIDIA's SHA-256 sum"
+            mv -f "$PART" "$RUN_FILE"
+            PART=
+            mark_ours "$NAME"
+            SOURCE="$URL_BASE/$V/$NAME sha256:$want_sum"
+        fi
     fi
 fi
 RUN=$RUN_FILE
@@ -796,7 +910,6 @@ echo "$SETUP" > "$STATE/setup"
 echo "$V" > "$STATE/version"
 rm -rf "$WORK"
 WORK=
-# Neither this installer nor any other in the cache is needed any more.
-clear_cache
+keep_installer "$NAME"
 say "set up NVIDIA's userspace $V for glibc programs ($( [ "$NV32" -eq 1 ] && echo '64- and 32-bit' || echo '64-bit'))"
 rebuild_cache

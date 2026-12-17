@@ -1,0 +1,9 @@
+# Directories in which update-nvidia looks for NVIDIA's installer
+# (NVIDIA-Linux-x86_64-<version>.run) before it downloads one, and their
+# subdirectories one level down (a cports sources directory keeps the
+# installer in <package>-<version>/). One absolute path per line; empty
+# lines and lines starting with "#" are skipped.
+#
+# A file found here is used only when it matches the SHA-256 sum NVIDIA
+# publishes for it, which needs the network. List only directories that
+# just root and users you trust can write to.

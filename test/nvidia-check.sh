@@ -13,7 +13,11 @@
 # content of one (nvidia.icd names libnvidia-opencl.so.1 in NVIDIA's
 # installer), and which development symlinks (lib*.so) exist. Then it checks
 # that a second run changes nothing and that --remove restores the GL
-# directories exactly.
+# directories exactly, and where the installer comes from without --run (with
+# a stand-in for curl, no network): from a directory listed in
+# /etc/glibc-compat/nvidia-installer-dirs when it matches NVIDIA's checksum,
+# from the cache for a repair without network, never from a symlink or
+# without NVIDIA's checksum.
 #
 # After that, the cases update-nvidia must survive: an interrupted run, a
 # record without its version, leftover links into another driver version,
@@ -201,8 +205,10 @@ want_conf="/usr/lib/x86_64-linux-gnu/GL/nvidia-$VD/lib"
 links=$(find "$GL64" -maxdepth 3 -type l -lname "*nvidia-$VD/*" | wc -l | tr -d ' ')
 [ "$links" -gt 0 ] && pass "$links manifests linked into the shared GL directories" || fail "no manifest linked into GL/"
 [ -s "$STATE/LICENSE" ] && pass "NVIDIA's license is kept in the record directory" || fail "no NVIDIA license in $STATE"
-[ ! -e "$T/var/cache/glibc-compat" ] && pass "the installer's copy in the download cache is gone" ||
-    fail "the download cache is still there"
+kept=$(ls -A "$T/var/cache/glibc-compat" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')
+[ "$kept" = ".update-nvidia-downloads NVIDIA-Linux-x86_64-$V.run NVIDIA-Linux-x86_64-$V.run.sha256sum " ] &&
+    pass "the download cache keeps this installer with its checksum, nothing else" ||
+    fail "the download cache holds: $kept"
 
 listing "$GL64" > "$T/after1.txt"
 UN --version="$V" --run="$RUN"
@@ -224,7 +230,100 @@ for a in x86_64-linux-gnu i386-linux-gnu; do
 done
 [ ! -e "$CONF" ] && [ ! -e "$STATE" ] && pass "--remove takes nvidia.conf and its record away" ||
     fail "--remove left nvidia.conf or its record"
+[ ! -e "$T/var/cache/glibc-compat" ] && pass "--remove empties and removes the download cache" ||
+    fail "--remove left the download cache: $(ls -A "$T/var/cache/glibc-compat" | tr '\n' ' ')"
 check_clean "--remove"
+
+echo "== where the installer comes from without --run =="
+# A stand-in for curl, as update-nvidia calls it: it serves the files of
+# FAKE_SERVER by name, notes every URL in FAKE_LOG and, with FAKE_OFFLINE=1,
+# fails every request the way a missing network does. The server has
+# NVIDIA's checksum file of the installer, not the installer itself.
+NAME="NVIDIA-Linux-x86_64-$V.run"
+FAKE="$T/fake-server"
+mkdir -p "$FAKE" "$T/fakebin"
+echo "$(sha256sum < "$RUN" | cut -d' ' -f1)  $NAME" > "$FAKE/$NAME.sha256sum"
+cat > "$T/fakebin/curl" <<'EOF'
+#!/bin/sh
+out= url=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift 2 ;;
+        --proto | --proto-redir | --retry | --connect-timeout | --speed-limit | --speed-time) shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+echo "$url" >> "$FAKE_LOG"
+[ "$FAKE_OFFLINE" -eq 0 ] || exit 6
+[ -f "$FAKE_SERVER/${url##*/}" ] || exit 22
+cp "$FAKE_SERVER/${url##*/}" "$out"
+EOF
+chmod +x "$T/fakebin/curl"
+UNN() { # <0 online, 1 offline> <arguments>: update-nvidia with the stand-in
+    offline=$1
+    shift
+    : > "$T/fake.log"
+    OUT=$(env PATH="$T/fakebin:$PATH" FAKE_SERVER="$FAKE" FAKE_LOG="$T/fake.log" \
+        FAKE_OFFLINE="$offline" sh "$SCRIPT_DIR/files/update-nvidia" --root="$T" "$@" 2>&1)
+    RC=$?
+}
+asked() { # <file name>: a URL that ends in it was requested
+    awk -v n="/$1" 'substr($0, length($0) - length(n) + 1) == n { f = 1 } END { exit !f }' "$T/fake.log"
+}
+mkdir -p "$T/etc/glibc-compat" "$T/srv/a" "$T/srv/b/nvidia-$V"
+DIRS="$T/etc/glibc-compat/nvidia-installer-dirs"
+# The first listed directory has a damaged file of that name, the second one
+# the installer one level down, as in a cports sources directory.
+printf 'not an installer\n' > "$T/srv/a/$NAME"
+ln "$RUN" "$T/srv/b/nvidia-$V/$NAME" 2>/dev/null || cp "$RUN" "$T/srv/b/nvidia-$V/$NAME"
+printf '%s\n' "# installers of the NVIDIA driver" "/srv/a" "" "  /srv/b/  " > "$DIRS"
+UNN 0 --version="$V"
+check_set_up "installer in a listed directory" "$V"
+printf '%s\n' "$OUT" | grep -qF "$T/srv/a/$NAME does not match NVIDIA's SHA-256 sum; not used" &&
+    pass "listed directory: a file that does not match NVIDIA's checksum is passed over" ||
+    fail "listed directory: no word on the damaged file"
+asked "$NAME.sha256sum" && ! asked "$NAME" &&
+    pass "listed directory: only NVIDIA's checksum was downloaded, not the installer" ||
+    fail "listed directory: requests were: $(tr '\n' ' ' < "$T/fake.log")"
+grep -qF "/srv/b/nvidia-$V/$NAME (listed in /etc/glibc-compat/nvidia-installer-dirs)" "$STATE/source" 2>/dev/null &&
+    pass "listed directory: the record names where the installer came from" ||
+    fail "listed directory: the record says: $(cat "$STATE/source" 2>/dev/null)"
+cmp -s "$RUN" "$T/var/cache/glibc-compat/$NAME" && [ -f "$T/var/cache/glibc-compat/$NAME.sha256sum" ] &&
+    pass "listed directory: the cache keeps a copy with its checksum" ||
+    fail "listed directory: the cache has no complete copy"
+
+# A repair (a library gone) without network: the installer in the cache.
+rm -f "$GL64/nvidia-$VD/lib/libGLX_nvidia.so.$V"
+UNN 1 --version="$V"
+check_set_up "repair without network" "$V"
+[ ! -s "$T/fake.log" ] && printf '%s\n' "$OUT" | grep -qF "using $T/var/cache/glibc-compat/$NAME" &&
+    pass "repair without network: it takes the installer from the cache and asks for nothing" ||
+    fail "repair without network: requests were: $(tr '\n' ' ' < "$T/fake.log")"
+[ -f "$GL64/nvidia-$VD/lib/libGLX_nvidia.so.$V" ] && pass "repair without network: the library is back" ||
+    fail "repair without network: the library is still missing"
+UN --remove
+
+# Without network a file from a listed directory is not used: nothing
+# vouches for it.
+UNN 1 --version="$V"
+expect_fail "listed directory without network" "cannot download NVIDIA's SHA-256 sum"
+printf '%s\n' "$OUT" | grep -qF -- "$T/srv/b/nvidia-$V/$NAME" &&
+    printf '%s\n' "$OUT" | grep -qF -- "--run=FILE" &&
+    pass "listed directory without network: it names the files found and --run for using one anyway" ||
+    fail "listed directory without network: no word on the files found or on --run"
+check_clean "listed directory without network"
+
+# A symlink in a listed directory is not taken, not even to the installer.
+rm -rf "$T/srv/a" "$T/srv/b"
+mkdir -p "$T/srv/a"
+ln -s "$RUN" "$T/srv/a/$NAME"
+UNN 0 --version="$V"
+expect_fail "a symlink in a listed directory" "cannot download"
+asked "$NAME" && pass "a symlink in a listed directory: passed over, the installer was asked for" ||
+    fail "a symlink in a listed directory: requests were: $(tr '\n' ' ' < "$T/fake.log")"
+check_clean "a symlink in a listed directory"
+rm -rf "$T/srv" "$T/etc" "$T/var/cache/glibc-compat" "$FAKE" "$T/fakebin" "$T/fake.log"
 
 echo "== an interrupted run =="
 # Killed after everything was recorded and created, before the record was

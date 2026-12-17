@@ -14,8 +14,17 @@
 # namespace that already changes /usr. Needs bubblewrap >= 0.11 (overlay
 # options; it must not be setuid).
 #
+# Programs of one machine to check in addition (its desktop, its glibc
+# applications) go into test/local.conf, which git ignores. It is read by
+# sh and may set:
+#   MUSL_PROGRAMS   musl programs whose libraries must stay the same
+#   GLIBC_PROGRAMS  glibc programs whose libraries must all be found
+#   GUI_PROGRAM     a glibc GUI program for --apps (ideally WebKit-based)
+#   GUI_READY       text in its log that says its window was painted
+#   GUI_BUSY        text in its log that says a running instance took over
+#
 # Usage: test/sandbox-check.sh [--apps] [--base-only] [--appimage=FILE]
-#   --apps        also start EpicGamesLauncher for a short GUI smoke test
+#   --apps        also start GUI_PROGRAM for a short GUI smoke test
 #   --base-only   leave build/root-nvidia out (glibc-compat alone, as on a
 #                 machine without an NVIDIA GPU)
 #   --appimage=FILE
@@ -43,6 +52,13 @@ for arg in "$@"; do
     esac
 done
 [ "$BASE_ONLY" -eq 0 ] && [ -d "$NVTREE" ] || NVTREE=
+MUSL_PROGRAMS=
+GLIBC_PROGRAMS=
+GUI_PROGRAM=
+GUI_READY=
+GUI_BUSY=
+# shellcheck source=/dev/null
+[ ! -f "$SCRIPT_DIR/test/local.conf" ] || . "$SCRIPT_DIR/test/local.conf"
 
 failures=0
 pass() { printf 'PASS  %s\n' "$*"; }
@@ -151,8 +167,8 @@ CACHE_DIR=$(mktemp -d) && [ -n "$CACHE_DIR" ] || {
     exit 2
 }
 tmp=
-epic_pid=
-trap '[ -z "$epic_pid" ] || kill -KILL -- "-$epic_pid" 2>/dev/null; rm -rf "$CACHE_DIR" ${tmp:+"$tmp"}' EXIT
+gui_pid=
+trap '[ -z "$gui_pid" ] || kill -KILL -- "-$gui_pid" 2>/dev/null; rm -rf "$CACHE_DIR" ${tmp:+"$tmp"}' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -197,8 +213,7 @@ fi
 echo "== musl side: nothing may change =="
 MUSL_LD=/lib/ld-musl-x86_64.so.1
 for bin in /usr/bin/sh /usr/bin/bash /usr/bin/python3 /usr/bin/apk /usr/bin/clang \
-    /usr/bin/flatpak /usr/bin/dbus-daemon /usr/bin/plasmashell /usr/bin/kwin_wayland \
-    /usr/bin/Hyprland /usr/bin/konsole /usr/bin/glib-compile-schemas; do
+    /usr/bin/flatpak /usr/bin/dbus-daemon /usr/bin/glib-compile-schemas $MUSL_PROGRAMS; do
     [ -x "$bin" ] || continue
     same "libraries of $bin" "$MUSL_LD --list $bin"
 done
@@ -250,8 +265,8 @@ resolve() { # <loader> <file as seen inside the sandbox>
         printf '%s\n' "$out" | grep -e 'not found' -e 'error' -e 'wrong' -e 'cannot' | head -n 5 | while IFS= read -r l; do info "$l"; done
     fi
 }
-for bin in /usr/bin/EpicGamesLauncher /usr/lib/brave-bin/brave /usr/lib/claude-desktop/claude-desktop \
-    /usr/libexec/webkit2gtk-4.1/WebKitWebProcess /usr/libexec/webkit2gtk-4.1/WebKitNetworkProcess; do
+for bin in /usr/libexec/webkit2gtk-4.1/WebKitWebProcess /usr/libexec/webkit2gtk-4.1/WebKitNetworkProcess \
+    $GLIBC_PROGRAMS; do
     resolve /usr/lib/ld-linux-x86-64.so.2 "$bin"
 done
 if [ -e "$TREE/usr/lib/ld-linux.so.2" ]; then
@@ -899,29 +914,38 @@ fi
 rm -rf "$fwd_dir"
 
 if [ "$WITH_APPS" -eq 1 ]; then
-    if [ -x /usr/bin/EpicGamesLauncher ]; then
-        echo "== GUI smoke test: EpicGamesLauncher for 30 s =="
-        log="$SCRIPT_DIR/build/epic-smoke.log"
-        # Its own process group, so the launcher and its WebKit processes
-        # all end with the test (they would outlive bwrap otherwise).
+    if [ -z "$GUI_PROGRAM" ]; then
+        skip "GUI smoke test: test/local.conf sets no GUI_PROGRAM"
+    elif [ ! -x "$GUI_PROGRAM" ]; then
+        skip "GUI smoke test: $GUI_PROGRAM is not installed"
+    else
+        echo "== GUI smoke test: $GUI_PROGRAM for 30 s =="
+        log="$SCRIPT_DIR/build/gui-smoke.log"
+        # Its own process group, so the program and its helper processes
+        # (WebKit's, for one) all end with the test (they would outlive bwrap
+        # otherwise).
         set -m
-        sandbox /usr/bin/EpicGamesLauncher > "$log" 2>&1 &
-        epic_pid=$!
+        sandbox "$GUI_PROGRAM" > "$log" 2>&1 &
+        gui_pid=$!
         set +m
         sleep 30
-        kill -TERM -- "-$epic_pid" 2>/dev/null
+        kill -TERM -- "-$gui_pid" 2>/dev/null
         sleep 2
-        kill -KILL -- "-$epic_pid" 2>/dev/null
-        epic_pid=
-        if grep -q 'Second instance detected' "$log"; then
-            skip "Epic launcher: an instance is already running and took over (quit it to run this test)"
+        kill -KILL -- "-$gui_pid" 2>/dev/null
+        gui_pid=
+        if [ -n "$GUI_BUSY" ] && grep -qF -- "$GUI_BUSY" "$log"; then
+            skip "GUI smoke test: a running instance took over (quit it to run this test)"
         else
-            grep -q 'CurtainLifted' "$log" && pass "Epic launcher painted its window" || fail "Epic launcher did not paint (see build/epic-smoke.log)"
+            if [ -z "$GUI_READY" ]; then
+                skip "GUI smoke test: test/local.conf sets no GUI_READY to recognise a painted window"
+            elif grep -qF -- "$GUI_READY" "$log"; then
+                pass "$GUI_PROGRAM painted its window"
+            else
+                fail "$GUI_PROGRAM did not paint (see build/gui-smoke.log)"
+            fi
             n=$(grep -c 'zero trusted certificates' "$log" || true)
             [ "$n" -eq 0 ] && pass "WebKit TLS trust store loaded" || fail "WebKit reports an empty TLS trust store ($n times)"
         fi
-    else
-        skip "EpicGamesLauncher is not installed"
     fi
 fi
 

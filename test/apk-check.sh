@@ -76,7 +76,10 @@ MUSL_LD=/lib/ld-musl-x86_64.so.1
 # The package of the current build, by the version ./build.sh recorded.
 [ -f "$BUILD/pkginfo" ] && [ -f "$BUILD/cache.txt" ] || die "no build — run ./build.sh and ./package-apk.sh first"
 PKGVER=$(. "$BUILD/pkginfo" && printf '%s\n' "$PKGVER")
-BASE_APK="$PKGDIR/glibc-compat-$PKGVER.apk"
+# the release number of package-apk.sh's package: the template's pkgrel
+PKGREL=$(sed -n 's/^pkgrel = \([0-9][0-9]*\)$/\1/p' "$SCRIPT_DIR/cports/user/glibc-compat/template.py")
+[ -n "$PKGREL" ] || die "cports/user/glibc-compat/template.py has no pkgrel"
+BASE_APK="$PKGDIR/glibc-compat-$PKGVER-r$PKGREL.apk"
 [ -f "$BASE_APK" ] || die "$BASE_APK is missing — run ./package-apk.sh (or pass --pkgdir)"
 for set in $OLD; do
     for f in $(echo "$set" | tr , ' '); do
@@ -202,7 +205,8 @@ fresh_root() {
 snapshot() {
     (cd "$T" && find . | sed 's|^\./||' | grep -v -e '^usr/lib/apk' -e '^etc/apk' | LC_ALL=C sort)
 }
-# NVIDIA's installer where update-nvidia looks first (it removes it after use).
+# NVIDIA's installer where update-nvidia looks first (after a setup it keeps
+# the one it used there, and only that one).
 seed_installer() { # [installer, by default the one of NV_VERSION]
     [ -n "$NV_VERSION" ] || return 0
     run=${1:-$NV_RUN}
@@ -263,15 +267,25 @@ check_nvidia() { # <label> <driver version that must be set up, "" for none>
             fail "$label: NVIDIA's userspace $2 is not set up as the only one (trees:$trees)"
             printf '%s\n' "$APK_OUT" | grep -i -e nvidia -e error | tail -n 5 | while IFS= read -r l; do info "$l"; done
         fi
-        [ ! -e "$T/var/cache/glibc-compat" ] &&
-            pass "$label: the download cache was emptied and removed" ||
-            fail "$label: /var/cache/glibc-compat is still there: $(ls -A "$T/var/cache/glibc-compat" | tr '\n' ' ')"
+        other=$(ls -A "$T/var/cache/glibc-compat" 2>/dev/null | grep -v -x -F \
+            -e "NVIDIA-Linux-x86_64-$2.run" -e "NVIDIA-Linux-x86_64-$2.run.sha256sum" -e .update-nvidia-downloads)
+        [ -z "$other" ] &&
+            pass "$label: the download cache holds nothing but the installer of $2 with its checksum" ||
+            fail "$label: /var/cache/glibc-compat also holds: $(echo $other)"
     else
         nv=$(find "$T/usr/lib/x86_64-linux-gnu/GL" "$T/usr/lib/i386-linux-gnu/GL" -maxdepth 1 -name 'nvidia-*' 2>/dev/null
             [ ! -e "$T/usr/lib/glibc-compat/ld.so.conf.d/nvidia.conf" ] || echo nvidia.conf
             [ ! -e "$T/usr/lib/glibc-compat/nvidia" ] || echo glibc-compat/nvidia)
         [ -z "$nv" ] && pass "$label: no NVIDIA userspace" || fail "$label: NVIDIA files present: $(echo $nv)"
     fi
+}
+# After a setup: its installer stays in the cache with its checksum, so a
+# repair needs no download.
+check_kept() { # <label> <driver version>
+    c=$T/var/cache/glibc-compat/NVIDIA-Linux-x86_64-$2.run
+    [ -f "$c" ] && [ -f "$c.sha256sum" ] &&
+        pass "$1: the cache keeps the installer of $2 with its checksum" ||
+        fail "$1: the installer of $2 is not kept in the cache"
 }
 check_clean() { # <label> [snapshot file]
     label=$1
@@ -339,6 +353,10 @@ if step "glibc-compat" add "$BASE_APK"; then
     [ "$(readlink "$T/etc/ld.so.cache")" = ../usr/lib/glibc-compat/ld.so.cache ] &&
         pass "glibc-compat: /etc/ld.so.cache points to its cache" ||
         fail "glibc-compat: /etc/ld.so.cache is $(readlink "$T/etc/ld.so.cache")"
+    dirs_conf="$T/etc/glibc-compat/nvidia-installer-dirs"
+    [ -f "$dirs_conf" ] && ! grep -q -v -e '^#' -e '^$' "$dirs_conf" &&
+        pass "glibc-compat: /etc/glibc-compat/nvidia-installer-dirs is there and lists no directory" ||
+        fail "glibc-compat: /etc/glibc-compat/nvidia-installer-dirs is missing or lists a directory"
 fi
 if [ -n "$NV_VERSION" ]; then
     snapshot > "$BUILD/apk-check.base"
@@ -346,6 +364,7 @@ if [ -n "$NV_VERSION" ]; then
     if step "+ $NV_DRIVER" add "$DRIVER_APK"; then
         check_state "+ $NV_DRIVER" "$BUILD/cache-nvidia.txt"
         check_nvidia "+ $NV_DRIVER" "$NV_VERSION"
+        check_kept "+ $NV_DRIVER" "$NV_VERSION"
     fi
     # A new release of the driver package with the same driver: the trigger
     # fires, update-nvidia keeps what it has (nothing is downloaded).
@@ -364,6 +383,7 @@ if [ -n "$NV_VERSION" ]; then
     if step "$label" add "$DUMMIES/$NV_DRIVER-$NV_VERSION2-r0.apk"; then
         check_state "$label" "$DUMMIES/cache-nvidia-$NV_VERSION2.txt"
         check_nvidia "$label" "$NV_VERSION2"
+        check_kept "$label" "$NV_VERSION2"
     fi
     if step "- $NV_DRIVER" del "$NV_DRIVER"; then
         check_state "- $NV_DRIVER" "$BUILD/cache.txt"
@@ -373,6 +393,7 @@ if [ -n "$NV_VERSION" ]; then
     seed_installer
     if step "+ $NV_DRIVER again" add "$DRIVER_APK"; then
         check_nvidia "+ $NV_DRIVER again" "$NV_VERSION"
+        check_kept "+ $NV_DRIVER again" "$NV_VERSION"
     fi
     step "removal" del glibc-compat "$NV_DRIVER" && check_clean "apk del glibc-compat $NV_DRIVER"
 else

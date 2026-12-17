@@ -1,6 +1,6 @@
 pkgname = "glibc-compat"
-pkgver = "0.0.1_p202612120909"
-pkgrel = 0
+pkgver = "0.0.1"
+pkgrel = 1
 archs = ["x86_64"]
 # gcompat puts its own loader at the glibc loader's path. vmware-workstation
 # up to r3 registers a libcrypt.so.1 of its own (crypt only) through
@@ -31,14 +31,15 @@ triggers = [
 pkgdesc = "Native glibc runtime for glibc programs on musl"
 license = "custom:multiple"
 url = "https://flathub.org"
-# The tree that build.sh of glibc-compat (~/.git/glibc-compat) assembles from
-# the flatpak runtimes installed on this machine, plus libcrypt.so.1 from Arch
-# Linux's libxcrypt-compat packages (pinned there; license texts in
-# /usr/lib/glibc-compat/licenses/libxcrypt). There is no download here: its
+# The tree that build.sh of glibc-compat assembles from the flatpak runtimes
+# installed on the build machine, plus libcrypt.so.1 and libfuse.so.2 from
+# Arch Linux's libxcrypt-compat and fuse2 packages (pinned there; license
+# texts in /usr/lib/glibc-compat/licenses). There is no download here: its
 # cports-sources.sh packs the tree into sources/glibc-compat-<ver>/ and
-# prints the pkgver and sha256 to put here.
+# prints the pkgver and sha256 to put here. pkgrel is also the release
+# number of the package that package-apk.sh builds.
 source = f"./glibc-compat-{pkgver}.tar.zst"
-sha256 = "32b1aa22fdd1ce39c518e5eff2fbfb8fb5042efea1d6299317ab27822a1cceb3"
+sha256 = "c9d2418d9ac8976c146ffec8ad01556c73b7a8b4b18183e20dac50f24cfce798"
 # The runtimes stay at the very paths glibc and the libraries were built for,
 # /usr/libexec and /usr/lib/locale included; nothing in the tree is a musl
 # ELF. No metadata is generated from the files: an automatic so:, pc: or
