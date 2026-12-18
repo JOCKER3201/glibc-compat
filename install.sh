@@ -174,7 +174,7 @@ uninstall_manifest() { # <manifest> <description>
     # Deepest paths first, so directories are already empty when reached.
     # Our own directory holds the manifests and is removed last, after it
     # the parents created for it (a fresh --destdir has no /usr/lib).
-    sort -r "$manifest" | while IFS= read -r p; do
+    LC_ALL=C sort -r "$manifest" | while IFS= read -r p; do
         case $p in "/$OWN_REL" | /usr/lib | /usr) continue ;; esac
         t="$ROOT$p"
         if [ -L "$t" ] || [ -f "$t" ]; then

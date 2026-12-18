@@ -62,9 +62,14 @@ if [ -z "$outside" ]; then
 fi
 [ -z "$outside" ] ||
     die "refusing a cache with entries outside $LIB64 and $LIB32 (first: $(printf '%s\n' "$outside" | head -n 1)); $CACHE is unchanged"
-for want in 'libc.so.6 (libc6,x86-64)' 'libc.so.6 (libc6)'; do
+# libc and the handoff library, which /etc/ld.so.preload names: without it
+# in the cache every glibc program would start without it.
+for want in 'libc.so.6 (libc6,x86-64)' 'libc.so.6 (libc6)' \
+    'libglibc-compat-preload.so (libc6,x86-64)' 'libglibc-compat-preload.so (libc6)'; do
     # The 32-bit loader is only there when glibc-compat was built with i386.
-    [ "$want" != 'libc.so.6 (libc6)' ] || [ -e /usr/lib/ld-linux.so.2 ] || continue
+    case $want in
+        *'(libc6)') [ -e /usr/lib/ld-linux.so.2 ] || continue ;;
+    esac
     printf '%s\n' "$listing" | grep -qF "$want" || die "the new cache lacks $want; $CACHE is unchanged"
 done
 

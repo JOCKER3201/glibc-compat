@@ -60,7 +60,8 @@ Without --run, the installer of the needed version comes from the first of:
      absolute path per line, and their subdirectories one level down (a
      cports sources directory keeps the installer in <package>-<version>/).
      A file found there is used only when it matches the SHA-256 sum NVIDIA
-     publishes for it, which needs the network;
+     publishes for it, which needs the network; no symlink is followed, and
+     only regular files of at most 2 GiB count;
   3. a download from download.nvidia.com.
 EOF
 }
@@ -113,7 +114,7 @@ case $WANT in
     '' | [0-9]*.[0-9]*) ;;
     *) die "--version takes a driver version such as 620.70.06" ;;
 esac
-case $WANT in *[!0-9.]*) die "--version takes a driver version such as 620.70.06" ;; esac
+case $WANT in *[!0-9.]* | *..* | *.) die "--version takes a driver version such as 620.70.06" ;; esac
 if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
     die "run it as root (or with --root=DIR on a test tree)"
 fi
@@ -175,14 +176,31 @@ driver_version() {
     esac
 }
 
+# The command that prints "<SHA-256 sum> ..." for a file.
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256=sha256sum
+elif command -v sha256 >/dev/null 2>&1; then
+    SHA256="sha256 -r"
+else
+    SHA256="openssl dgst -sha256 -r"
+fi
 sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d ' ' -f 1
-    elif command -v sha256 >/dev/null 2>&1; then
-        sha256 -q "$1"
+    $SHA256 "$1" | cut -d ' ' -f 1
+}
+# Reading a file that a listed directory led to: whoever can write there may
+# put a FIFO (opening it blocks) or a huge file in its place after the
+# checks, so those reads end after READ_LIMIT seconds where timeout(1) is
+# there (an installer is read in seconds).
+READ_LIMIT=600
+bounded() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$READ_LIMIT" "$@"
     else
-        openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1
+        "$@"
     fi
+}
+bounded_sha256_of() {
+    bounded $SHA256 "$1" | cut -d ' ' -f 1
 }
 valid_sum() {
     case $1 in '' | *[!0-9a-f]*) return 1 ;; esac
@@ -351,9 +369,20 @@ keep_installer() { # <name>
 }
 
 # The installers of version V (NAME) in the directories that DIRS_CONF lists
-# and one level below them, one path per line. Lines of DIRS_CONF are
-# absolute paths; empty lines and lines starting with "#" are skipped. Only
-# regular files count, not symlinks to them.
+# and in their subdirectories, one path per line. Lines of DIRS_CONF are
+# absolute paths; empty lines and lines starting with "#" are skipped. No
+# symlink is followed, neither a listed directory nor a subdirectory nor the
+# file. A file counts only when it is a regular file of at most 2 GiB, which
+# find tells from its metadata without opening it (a FIFO would block).
+MAX_INSTALLER_BLOCKS=4194304 # 2 GiB in find's 512-byte blocks
+installer_at() { # <path>
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if [ -n "$(find "$1" -prune -type f -size -"$((MAX_INSTALLER_BLOCKS + 1))" -print 2>/dev/null)" ]; then
+        printf '%s\n' "$1"
+    else
+        warn "$1 is not a regular file of at most 2 GiB; skipped"
+    fi
+}
 listed_installers() {
     [ -f "$DIRS_CONF" ] || return 0
     while read -r d || [ -n "$d" ]; do
@@ -371,9 +400,16 @@ listed_installers() {
                 *) break ;;
             esac
         done
-        for c in "$ROOT$d/$NAME" "$ROOT$d"/*/"$NAME"; do
-            if [ -f "$c" ] && [ ! -L "$c" ]; then
-                printf '%s\n' "$c"
+        dir=$ROOT$d
+        if [ -L "$dir" ]; then
+            warn "$DIRS_CONF: $d is a symlink, skipped"
+            continue
+        fi
+        [ -d "$dir" ] || continue
+        installer_at "$dir/$NAME"
+        for s in "$dir"/*; do
+            if [ -d "$s" ] && [ ! -L "$s" ]; then
+                installer_at "$s/$NAME"
             fi
         done
     done < "$DIRS_CONF"
@@ -540,22 +576,24 @@ else
     else
         # The installer in a directory that DIRS_CONF lists. Other users may
         # be able to write there, so only the sum NVIDIA publishes vouches
-        # for it: it is checked where it lies, copied (no more than its size)
-        # into the cache, which only root can change, and checked again there.
+        # for it: it is checked where it lies, copied (no more than the size
+        # ls reports, without opening it) into the cache, which only root can
+        # change, and checked again there. Reads where it lies are bounded.
         want_sum=
         found=
         list=$(listed_installers)
         if [ -n "$list" ]; then
             nvidia_sum || die "cannot download NVIDIA's SHA-256 sum ($URL_BASE/$V/$NAME.sha256sum) to check what ${DIRS_CONF#"$ROOT"} led to ($(printf '%s\n' "$list" | tr '\n' ' ' | sed 's/ $//')); without it none of that is used, but update-nvidia --run=FILE takes one anyway"
             while IFS= read -r c; do
-                size=$(wc -c < "$c" | tr -d ' ') || size=
-                if [ -z "$size" ] || [ "$(sha256_of "$c")" != "$want_sum" ]; then
+                size=$(ls -ln "$c" 2>/dev/null | awk 'NR == 1 { print $5 }')
+                case $size in *[!0-9]*) size= ;; esac
+                if [ -z "$size" ] || [ "$(bounded_sha256_of "$c")" != "$want_sum" ]; then
                     warn "$c does not match NVIDIA's SHA-256 sum; not used"
                     continue
                 fi
                 PART=$RUN_FILE.part
                 rm -f "$PART"
-                if (umask 077 && head -c "$size" "$c" > "$PART") &&
+                if (umask 077 && bounded head -c "$size" "$c" > "$PART") &&
                     [ "$(sha256_of "$PART")" = "$want_sum" ]; then
                     chmod 0644 "$PART"
                     mv -f "$PART" "$RUN_FILE"
@@ -596,9 +634,10 @@ RUN=$RUN_FILE
 # that, which makes a local user the owner of system libraries, so neither
 # owners nor modes are extracted (the modes come from the manifest below).
 untar() { "$TAR" --no-same-owner --no-same-permissions "$@"; }
-header=$(head -n 40 "$RUN" | tr -d '\0')
-skip=$(printf '%s\n' "$header" | sed -n 's/^skip=\([0-9][0-9]*\)$/\1/p' | head -n 1)
-run_version=$(printf '%s\n' "$header" | sed -n 's/^version_string=\([0-9.]*\)$/\1/p' | head -n 1)
+# The header's skip= and version_string= lines, with or without quotes.
+header=$(head -n 80 "$RUN" | tr -d '\0')
+skip=$(printf '%s\n' "$header" | sed -n 's/^skip="\{0,1\}\([0-9][0-9]*\)"\{0,1\}$/\1/p' | head -n 1)
+run_version=$(printf '%s\n' "$header" | sed -n 's/^version_string="\{0,1\}\([0-9.]*\)"\{0,1\}$/\1/p' | head -n 1)
 [ -n "$skip" ] || die "$RUN does not look like NVIDIA's installer"
 [ "$run_version" = "$V" ] || die "$RUN is driver ${run_version:-?}, not $V"
 
@@ -694,8 +733,11 @@ awk -v ver="$V" '
     type == "OPENGL_DATA" { file("both", path, "share/nvidia/" base(path)); next }
     type == "APPLICATION_PROFILE" {
         file("both", path, "share/nvidia/" path)
+        # the name without "-<version>" (taken literally: the dots of the
+        # version are no wildcards here)
         unversioned = path
-        sub("-" ver, "", unversioned)
+        vpos = index(path, "-" ver)
+        if (vpos) unversioned = substr(path, 1, vpos - 1) substr(path, vpos + length(ver) + 1)
         if (unversioned != path) link("both", "share/nvidia/" unversioned, path)
         next
     }

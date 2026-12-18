@@ -167,8 +167,12 @@ CACHE_DIR=$(mktemp -d) && [ -n "$CACHE_DIR" ] || {
     exit 2
 }
 tmp=
+lc_dir=
+am_dir=
+fwd_dir=
 gui_pid=
-trap '[ -z "$gui_pid" ] || kill -KILL -- "-$gui_pid" 2>/dev/null; rm -rf "$CACHE_DIR" ${tmp:+"$tmp"}' EXIT
+trap '[ -z "$gui_pid" ] || kill -KILL -- "-$gui_pid" 2>/dev/null
+    rm -rf "$CACHE_DIR" ${tmp:+"$tmp"} ${lc_dir:+"$lc_dir"} ${am_dir:+"$am_dir"} ${fwd_dir:+"$fwd_dir"}' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -550,6 +554,20 @@ print(subprocess.run(["/usr/bin/true"]).returncode,
     [ "$out" = "0 0 0" ] && pass "musl programs started by glibc with glibc LD_PRELOAD run (exec, posix_spawn, posix_spawnp)" ||
         fail "musl children with glibc LD_PRELOAD (exec, posix_spawn, posix_spawnp): ${out:-<nothing>}"
 
+    # A glibc program with no LD_PRELOAD runs env, which sets a glibc one
+    # for a musl program: glibc-compat's GNU env stands in, as the musl env
+    # would hand the glibc library to the musl program, which dies of it.
+    out=$(sandbox env -u LD_PRELOAD "$GN/bin/python3" -I -c '
+import os, subprocess
+argv = ["env", "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libsqlite3.so.0", "/usr/bin/true"]
+env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+w = lambda pid: os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+print(subprocess.run(["/usr/bin/env"] + argv[1:], env=env).returncode,
+      w(os.posix_spawn("/usr/bin/env", argv, env)),
+      w(os.posix_spawnp("env", argv, env)))' 2>/dev/null)
+    [ "$out" = "0 0 0" ] && pass "env that sets a glibc LD_PRELOAD for a musl program, started by glibc without one, runs it (exec, posix_spawn, posix_spawnp)" ||
+        fail "env that sets a glibc LD_PRELOAD, started by glibc without one: ${out:-<nothing>}"
+
     # The glibc shell must not run what the kernel would refuse: a
     # non-executable "#!/bin/sh" file early in PATH is skipped, as by glibc.
     # "#!/usr/bin/env bash" scripts keep LD_PRELOAD like "#!/bin/sh" ones.
@@ -694,8 +712,8 @@ exit=0" "$(glibc_sees "$tmp/lit/\$LIB/libz.so.1")"
         esac
         # Only the wrong ELF class left out, no glibc library: the system
         # shell stays (and keeps the musl library).
-        if [ -e /usr/lib/i386-linux-gnu/$P ]; then
-            cp /usr/lib/i386-linux-gnu/$P "$tmp/other-class.so"
+        if [ -e "$TREE/usr/lib/i386-linux-gnu/$P" ]; then
+            cp "$TREE/usr/lib/i386-linux-gnu/$P" "$tmp/other-class.so"
             out=$(handoff "$MLZ:$tmp/other-class.so" /bin/sh -c \
                 'echo "${BASH_VERSION:-no-bash} $LD_PRELOAD"; grep -q /usr/lib/libz.so.1 /proc/$$/maps && echo mapped')
             expect "musl library + library of the other ELF class to the system shell: no glibc shell" \
@@ -722,7 +740,7 @@ os.waitpid(pid, 0)" 2>&1)
     ind=$(cd "$TREE/usr/lib/x86_64-linux-gnu" && ls libabsl_log_severity.so.* 2>/dev/null | head -n 1)
     if [ -n "$ind" ]; then
         # a copy outside the glibc directories: told apart by its ELF alone
-        cp "/usr/lib/x86_64-linux-gnu/$ind" "$tmp/$ind"
+        cp "$TREE/usr/lib/x86_64-linux-gnu/$ind" "$tmp/$ind"
         expect "glibc library that needs glibc only through libstdc++, to a musl program: left out" \
             "LD_PRELOAD=<unset>
 exit=0" "$(musl_sees "$tmp/$ind")"

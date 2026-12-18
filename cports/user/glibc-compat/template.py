@@ -1,6 +1,6 @@
 pkgname = "glibc-compat"
 pkgver = "0.0.1"
-pkgrel = 1
+pkgrel = 2
 archs = ["x86_64"]
 # gcompat puts its own loader at the glibc loader's path. vmware-workstation
 # up to r3 registers a libcrypt.so.1 of its own (crypt only) through
@@ -21,8 +21,10 @@ depends = [
 # when a package registers or removes library directories in ld.so.conf.d,
 # and when the host's NVIDIA driver package (Chimera's nvidia*-libs, which
 # fills /usr/lib/nvidia/wine and /usr/lib/gbm) is installed, upgraded or
-# removed. pre-deinstall removes what update-nvidia set up. Keep this list in
-# step with package-apk.sh.
+# removed. pre-deinstall removes what update-nvidia set up, but only in the
+# package of package-apk.sh: cbuild packages no script but the trigger, so
+# with this template run update-nvidia --remove before apk del. Keep this
+# list in step with package-apk.sh.
 triggers = [
     "/usr/lib/glibc-compat/ld.so.conf.d",
     "/usr/lib/nvidia/wine",
@@ -30,7 +32,7 @@ triggers = [
 ]
 pkgdesc = "Native glibc runtime for glibc programs on musl"
 license = "custom:multiple"
-url = "https://flathub.org"
+url = "https://github.com/JOCKER3201/glibc-compat"
 # The tree that build.sh of glibc-compat assembles from the flatpak runtimes
 # installed on the build machine, plus libcrypt.so.1 and libfuse.so.2 from
 # Arch Linux's libxcrypt-compat and fuse2 packages (pinned there; license
@@ -39,7 +41,7 @@ url = "https://flathub.org"
 # prints the pkgver and sha256 to put here. pkgrel is also the release
 # number of the package that package-apk.sh builds.
 source = f"./glibc-compat-{pkgver}.tar.zst"
-sha256 = "c9d2418d9ac8976c146ffec8ad01556c73b7a8b4b18183e20dac50f24cfce798"
+sha256 = "ffbc340cea3a973e858d9c0f82d85433b294348563735b94166010316f91317c"
 # The runtimes stay at the very paths glibc and the libraries were built for,
 # /usr/libexec and /usr/lib/locale included; nothing in the tree is a musl
 # ELF. No metadata is generated from the files: an automatic so:, pc: or
@@ -72,8 +74,11 @@ def install(self):
     # ld.so.preload, the ld.so.cache link and the TLS trust links
     self.install_files("etc", ".")
     # Python bytecode that the Mesa extensions keep next to their license
-    # texts (generator scripts); nothing runs it
+    # texts (generator scripts); nothing runs it. build.sh leaves it out
+    # already; this only covers a tree from an older build.sh.
     self.uninstall(
-        "usr/lib/*/GL/default/share/licenses/**/__pycache__", glob=True
+        "usr/lib/*/GL/default/share/licenses/**/__pycache__",
+        glob=True,
+        missing_ok=True,
     )
     self.install_license("LICENSE")

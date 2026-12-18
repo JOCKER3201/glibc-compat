@@ -324,9 +324,10 @@ deps_of() { # <package file>
 paths_of() { # <package file>
     apk adbdump "$1" | awk '/^  - name: / { d = $3; print d; next } /^      - name: / { print d "/" $3 }'
 }
-# Exactly these: the conflicts, and what update-nvidia needs (curl, bsdtar).
+# Exactly these: the conflicts (vmware-workstation older than r4 registers a
+# libcrypt.so.1 of its own), and what update-nvidia needs (curl, bsdtar).
 deps=$(deps_of "$BASE_APK" | LC_ALL=C sort | tr '\n' ' ')
-want_deps='!gcompat !glibc-compat-nvidia curl libarchive-progs '
+want_deps='!gcompat !glibc-compat-nvidia !vmware-workstation<25.0.0_p24995812-r4 curl libarchive-progs '
 [ "$deps" = "$want_deps" ] && pass "glibc-compat depends on no NVIDIA package: $deps" ||
     fail "glibc-compat depends on '$deps' instead of '$want_deps'"
 # NVIDIA's own files; the free VA-API driver for NVIDIA GPUs and Mesa's

@@ -91,9 +91,11 @@ from one world into the other.
 `glibc-compat` of it: everything above, with Mesa for Intel, AMD and the
 other GPUs Mesa drives, and the free VA-API driver for NVIDIA GPUs
 (`nvidia-vaapi-driver`, MIT). It contains no file of NVIDIA's and depends on
-no driver; it conflicts with `gcompat` and with `glibc-compat-nvidia` (the
+no driver; it conflicts with `gcompat`, with `glibc-compat-nvidia` (the
 separate NVIDIA package of the development builds, which it replaces) and
-depends on `curl` and `libarchive-progs` for `update-nvidia`.
+with `vmware-workstation` packages older than `25.0.0_p24995812-r4` (they
+register a `libcrypt.so.1` of their own that would come first in the cache),
+and depends on `curl` and `libarchive-progs` for `update-nvidia`.
 
 NVIDIA's userspace for glibc programs comes from NVIDIA, on the machine
 that uses it. `/usr/lib/glibc-compat/libexec/update-nvidia` finds the
@@ -150,8 +152,13 @@ removes NVIDIA's userspace and the download cache.
    `sources/<package>-<version>/`, so listing its `sources` directory spares
    the second download. A file found there is used only when it matches the
    SHA-256 sum NVIDIA publishes for it, which needs the network; it is
-   checked where it lies, copied into the cache and checked again. The file
-   lists no directory by default, and apk keeps a changed one on upgrades.
+   checked where it lies, copied into the cache and checked again. No
+   symlink is followed (neither a listed directory, nor a subdirectory, nor
+   the file), only regular files of at most 2 GiB count, which is told from
+   their metadata without opening them, and reading one ends after ten
+   minutes: a file swapped for a FIFO or a huge one cannot hold up the apk
+   transaction. The file lists no directory by default, and apk keeps a
+   changed one on upgrades.
 3. A download from `download.nvidia.com`.
 
 Without network, put the installer and its `.sha256sum`, both from
@@ -222,7 +229,9 @@ fixes both on the glibc side:
   `-u LD_PRELOAD`) or is looked up without `PATH` (also `-u PATH`, or no
   `PATH` in the caller's environment); and with `-S`. An assignment that
   sets `LD_PRELOAD` for a program, also in the string of `-S`, always brings
-  in GNU `env`, and so does a `-S` string that sets it even where `env` only
+  in GNU `env`, also when the caller's own `LD_PRELOAD` is empty or holds no
+  glibc library (the musl `env` would hand what it sets to a musl program
+  unchecked), and so does a `-S` string that sets it even where `env` only
   prints. Under GNU `env`, a program file without `#!` runs with `sh`, as on
   glibc systems, where the system `env` fails with exit status 126. Any other
   program gets `LD_PRELOAD` without the glibc entries.
@@ -477,6 +486,12 @@ test/nvidia-check.sh               # optional: update-nvidia against the flatpak
 ./cports-sources.sh --cports=DIR   # or: sources for the cports template (below)
 ```
 
+`./package-apk.sh` writes `build/glibc-compat-<version>-r<release>.apk`,
+where the release is the `pkgrel` of `cports/user/glibc-compat/template.py`.
+It does not overwrite an existing package of that version: a changed
+package needs a higher `pkgrel`, or apk would not install it over the old
+one.
+
 `build/root` is the same on every machine with the same flatpak runtimes,
 so the package built on an NVIDIA machine also serves machines with Intel
 or AMD GPUs. Each build removes the package left in `build/`; move it
@@ -539,8 +554,9 @@ cbuild builds packages without install scripts other than triggers (a
 policy of Chimera's), so the cports package lacks the pre-deinstall script:
 before `apk del glibc-compat`, run
 `/usr/lib/glibc-compat/libexec/update-nvidia --remove` as root, or NVIDIA's
-userspace (about 1 GB) stays behind. The package of `./package-apk.sh` has
-the script. While packages of the development builds' `glibc-compat-nvidia`
+userspace (about 1 GB) and the cached installer (about 525 MB) stay behind,
+and with the package goes the `update-nvidia` that could remove them. The
+package of `./package-apk.sh` has the script. While packages of the development builds' `glibc-compat-nvidia`
 in `packages/user` require `glibc-compat-runtime`, which glibc-compat no
 longer provides, cbuild keeps the new package staged in `pkgstage/user`;
 remove those packages (and the `user/glibc-compat-nvidia` template) from the

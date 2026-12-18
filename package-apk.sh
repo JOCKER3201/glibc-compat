@@ -90,6 +90,10 @@ package() { # <tree> <pkginfo> [extra apk mkpkg arguments...]
 
     version=$PKGVER-r$PKGREL
     output="$OUTDIR/$PKGNAME-$version.apk"
+    # A changed package needs a new version, or apk would not install it over
+    # the old one: raise pkgrel for each release.
+    [ ! -e "$output" ] ||
+        die "$output exists already; raise pkgrel in cports/user/glibc-compat/template.py for a new release (or remove the file to build this one again)"
     set -- \
         --info name:"$PKGNAME" \
         --info version:"$version" \

@@ -123,7 +123,7 @@ build_preload() { # <clang target> <output>
     # unversioned and so interposes every version.
     map="$OUT/preload-$1.map"
     case $1 in
-        i686-*) printf 'GLIBC_2.1 { global: popen; pclose; };\nGLIBC_2.15 { global: posix_spawn; posix_spawnp; } GLIBC_2.1;\n' > "$map" ;;
+        i686-*) printf 'GLIBC_2.1 { global: popen; pclose; fclose; };\nGLIBC_2.15 { global: posix_spawn; posix_spawnp; } GLIBC_2.1;\n' > "$map" ;;
         *) printf 'GLIBC_2.15 { global: posix_spawn; posix_spawnp; };\n' > "$map" ;;
     esac
     "$CC" --target="$1" -std=c11 -O2 -fPIC -shared -nostdlib -nostdinc \
@@ -184,9 +184,17 @@ fetch_arch_pkg() { # <name> <file> <sha256>
     mkdir -p "$DOWNLOADS"
     url="$ARCH_ARCHIVE/$(printf '%.1s' "$1")/$1/$2"
     note "downloading $url"
-    curl -fsSL --retry 3 -o "$f.part" "$url" || die "cannot download $url (or put the file into $DOWNLOADS)"
+    # over HTTPS only (redirects too), without the caller's curl configuration;
+    # the file takes its name only once its checksum is right
+    curl -q -fsSL --proto =https --proto-redir =https --retry 3 -o "$f.part" "$url" || {
+        rm -f "$f.part"
+        die "cannot download $url (or put the file into $DOWNLOADS)"
+    }
+    [ "$(sha256_of "$f.part")" = "$3" ] || {
+        rm -f "$f.part"
+        die "$url does not have the sha256 $3"
+    }
     mv -f "$f.part" "$f"
-    [ "$(sha256_of "$f")" = "$3" ] || die "$f does not have the sha256 $3"
 }
 
 # Put the libcrypt.so.1 of an Arch package into the tree, under its own file
@@ -533,18 +541,41 @@ note "license texts of the runtime: $(ls "$LIC" | wc -l | tr -d ' ') groups in /
 
 # dconf GSettings backend: the GNOME runtime does not ship it, but flatpak
 # apps that need it bundle a glibc build. Without it glibc GTK apps ignore the
-# desktop's theme and button layout.
-DCONF_MODULE=$(find "$HOME/.local/share/flatpak/app" /var/lib/flatpak/app \
-    -path '*/files/lib/gio/modules/libdconfsettings.so' 2>/dev/null | head -n 1)
+# desktop's theme and button layout. It comes from the active $ARCH deployment
+# of the first such app (by name); buildinfo records which app and commit.
+DCONF_MODULE=
+DCONF_SOURCE=
+for a in "$HOME"/.local/share/flatpak/app/*/"$ARCH"/*/active /var/lib/flatpak/app/*/"$ARCH"/*/active; do
+    m="$a/files/lib/gio/modules/libdconfsettings.so"
+    [ -f "$m" ] || continue
+    app=${a%/"$ARCH"/*/active}
+    branch=${a%/active}
+    DCONF_MODULE=$m
+    DCONF_SOURCE="${app##*/}/$ARCH/${branch##*/} $(readlink "$a")"
+    break
+done
 if [ -n "$DCONF_MODULE" ]; then
-    app_lib=$(dirname "$(dirname "$(dirname "$DCONF_MODULE")")")
+    # checked like the libraries from Arch packages: the right ELF class, no
+    # RPATH, no executable stack, and (below, with check_binds) every symbol
+    # bound by the runtime's glibc
+    readelf -h "$DCONF_MODULE" | grep -q "Class:[[:space:]]*ELF64\$" ||
+        die "$DCONF_MODULE is not ELF64"
+    dyn=$(readelf -d "$DCONF_MODULE")
+    ! printf '%s\n' "$dyn" | grep -q -e '(RPATH)' -e '(RUNPATH)' || die "$DCONF_MODULE has an RPATH"
+    ! readelf -W -l "$DCONF_MODULE" | grep 'GNU_STACK' | grep -q 'RWE' ||
+        die "$DCONF_MODULE asks for an executable stack"
     cp -L "$DCONF_MODULE" "$ROOT/$LIB64/gio/modules/"
+    # libdconf.so.1 too, when the app has it; it is required only when the
+    # module needs it (some builds link the dconf client in)
+    app_lib=${DCONF_MODULE%/gio/modules/libdconfsettings.so}
     for f in "$app_lib"/libdconf.so.1*; do
         [ -e "$f" ] || continue
         [ -e "$ROOT/$LIB64/$(basename "$f")" ] || cp -a "$f" "$ROOT/$LIB64/"
     done
-    [ -e "$ROOT/$LIB64/libdconf.so.1" ] || die "libdconf.so.1 not found next to $DCONF_MODULE"
-    note "dconf GSettings backend from $(echo "$DCONF_MODULE" | sed 's|.*/app/\([^/]*\)/.*|\1|')"
+    if printf '%s\n' "$dyn" | grep -q '(NEEDED).*\[libdconf\.so\.1\]'; then
+        [ -e "$ROOT/$LIB64/libdconf.so.1" ] || die "libdconf.so.1, which $DCONF_MODULE needs, is not next to it"
+    fi
+    note "dconf GSettings backend from $DCONF_SOURCE"
 else
     warn "no glibc libdconfsettings.so found (install e.g. ca.desrt.dconf-editor from flathub);"
     warn "glibc GTK apps will not follow the desktop theme settings"
@@ -645,8 +676,9 @@ fi
 
 # Optional platform extensions with their flatpak mount points. The VA-API
 # driver for NVIDIA GPUs (nvidia-vaapi-driver, MIT) is free software that
-# decodes through NVIDIA's libcuda once update-nvidia has set that up.
-NV_VAAPI_REF=
+# decodes through NVIDIA's libcuda once update-nvidia has set that up. The
+# ones taken are recorded in buildinfo (EXT_REFS).
+EXT_REFS=
 for spec in \
     "org.freedesktop.Platform.VAAPI.nvidia:dri/nvidia-vaapi-driver" \
     "org.freedesktop.Platform.codecs-extra:codecs-extra"; do
@@ -665,7 +697,7 @@ for spec in \
     mkdir -p "$tree/$LIB64/$subdir"
     cp -a "$src/." "$tree/$LIB64/$subdir/"
     [ ! -d "$tree/$LIB64/$subdir/lib" ] || echo "/$LIB64/$subdir/lib" >> "$conf"
-    [ "$id" != org.freedesktop.Platform.VAAPI.nvidia ] || NV_VAAPI_REF="$id/$ARCH/$want"
+    EXT_REFS="$EXT_REFS $id/$ARCH/$want"
 done
 
 # Flatpak adds codecs-extra's GStreamer plugins through GST_PLUGIN_SYSTEM_PATH;
@@ -796,6 +828,10 @@ check_binds /usr/lib/ld-linux-x86-64.so.2 "/$LIB64/libcrypt.so.1"
 note "libcrypt.so.1 binds to the runtime's glibc"
 check_binds /usr/lib/ld-linux-x86-64.so.2 "/$LIB64/libfuse.so.2"
 note "libfuse.so.2 binds to the runtime's glibc"
+if [ -n "$DCONF_MODULE" ]; then
+    check_binds /usr/lib/ld-linux-x86-64.so.2 "/$LIB64/gio/modules/libdconfsettings.so"
+    note "libdconfsettings.so binds to the runtime's glibc"
+fi
 
 if [ -n "$NV_NAME" ]; then
     log "ld.so.cache with NVIDIA's userspace (check only)"
@@ -843,6 +879,13 @@ if [ -n "$DCONF_MODULE" ]; then
     grep -q '^libdconfsettings.so: gsettings-backend' "$ROOT/$LIB64/gio/modules/giomodule.cache" ||
         die "giomodule.cache does not list the dconf backend"
 fi
+
+# Python bytecode that the Mesa extensions keep next to their license texts
+# (from generator scripts): nothing runs it. Both packages leave it out.
+for d in "$ROOT/$LIB64/GL" "$ROOT/$LIB32/GL"; do
+    [ -d "$d" ] || continue
+    find "$d" -type d -name __pycache__ -prune -exec rm -rf {} +
+done
 
 # --- safety: what the tree may contain ------------------------------------------
 bad=$(cd "$ROOT" && find . -mindepth 1 | sed 's|^\./||' | while IFS= read -r p; do
@@ -923,6 +966,12 @@ ASSEMBLED=$(date -u '+%Y-%m-%dT%H:%MZ')
     echo "$LIBXCRYPT64_PKG $LIBXCRYPT64_SHA256"
     [ "$WITH_I386" -eq 0 ] || echo "$LIBXCRYPT32_PKG $LIBXCRYPT32_SHA256"
     echo "runtime-branch $FD_BRANCH"
+    # appended after the lines that tests read by number
+    echo "$FUSE2_PKG $FUSE2_SHA256"
+    for r in $EXT_REFS; do
+        echo "$r $(commit_of "$r")"
+    done
+    [ -z "$DCONF_SOURCE" ] || echo "dconf-module $DCONF_SOURCE"
 } > "$ROOT/$OWN/buildinfo"
 
 # The package version is the project's; its release number (-rN) is the
@@ -933,8 +982,11 @@ PKGVER=$VERSION
     echo "PKGVER='$PKGVER'"
     echo "PKGDESC='glibc runtime for native glibc programs on musl (GNOME $GNOME_BRANCH, Mesa${C32_BRANCH:+, i386})'"
     # update-nvidia downloads NVIDIA's installer (curl) and unpacks it (bsdtar);
-    # it replaces the separate glibc-compat-nvidia package of older releases
-    echo "PKGDEPENDS='!gcompat !glibc-compat-nvidia curl libarchive-progs'"
+    # it replaces the separate glibc-compat-nvidia package of older releases.
+    # vmware-workstation up to r3 registers a libcrypt.so.1 of its own (crypt
+    # only) through ld.so.conf.d, which ld.so.cache would put first. The same
+    # list as the cports template's depends.
+    echo "PKGDEPENDS='!gcompat !glibc-compat-nvidia !vmware-workstation<25.0.0_p24995812-r4 curl libarchive-progs'"
 } > "$OUT/pkginfo"
 
 if [ -n "$NV_NAME" ]; then

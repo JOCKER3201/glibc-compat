@@ -260,12 +260,15 @@ echo "$url" >> "$FAKE_LOG"
 cp "$FAKE_SERVER/${url##*/}" "$out"
 EOF
 chmod +x "$T/fakebin/curl"
+# A run that hangs (on a FIFO, say) is killed after 5 minutes.
+LIMIT=
+! command -v timeout >/dev/null 2>&1 || LIMIT="timeout 300"
 UNN() { # <0 online, 1 offline> <arguments>: update-nvidia with the stand-in
     offline=$1
     shift
     : > "$T/fake.log"
     OUT=$(env PATH="$T/fakebin:$PATH" FAKE_SERVER="$FAKE" FAKE_LOG="$T/fake.log" \
-        FAKE_OFFLINE="$offline" sh "$SCRIPT_DIR/files/update-nvidia" --root="$T" "$@" 2>&1)
+        FAKE_OFFLINE="$offline" $LIMIT sh "$SCRIPT_DIR/files/update-nvidia" --root="$T" "$@" 2>&1)
     RC=$?
 }
 asked() { # <file name>: a URL that ends in it was requested
@@ -323,6 +326,39 @@ expect_fail "a symlink in a listed directory" "cannot download"
 asked "$NAME" && pass "a symlink in a listed directory: passed over, the installer was asked for" ||
     fail "a symlink in a listed directory: requests were: $(tr '\n' ' ' < "$T/fake.log")"
 check_clean "a symlink in a listed directory"
+
+# Nor a subdirectory or a listed directory that is a symlink, a FIFO
+# (opening one would block) or a file bigger than an installer can be (it
+# would be read for nothing).
+skipped() { # <label> <part of the warning>
+    expect_fail "$1" "cannot download"
+    printf '%s\n' "$OUT" | grep -qF -- "$2" && asked "$NAME" &&
+        pass "$1: passed over (\"$2\"), the installer was asked for" ||
+        fail "$1: not passed over as expected: $(printf '%s\n' "$OUT" | tail -n 2 | tr '\n' ' ')"
+}
+rm -rf "$T/srv/a"
+mkdir -p "$T/srv/a" "$T/elsewhere"
+ln "$RUN" "$T/elsewhere/$NAME" 2>/dev/null || cp "$RUN" "$T/elsewhere/$NAME"
+ln -s "$T/elsewhere" "$T/srv/a/link"
+UNN 0 --version="$V"
+skipped "a subdirectory that is a symlink" "cannot download"
+! printf '%s\n' "$OUT" | grep -qF "using $T/srv/a/link" &&
+    pass "a subdirectory that is a symlink: not followed" || fail "a subdirectory that is a symlink: followed"
+rm -f "$T/srv/a/link"
+ln -s "$T/elsewhere" "$T/srv/c"
+printf '%s\n' /srv/c > "$DIRS"
+UNN 0 --version="$V"
+skipped "a listed directory that is a symlink" "/srv/c is a symlink, skipped"
+rm -rf "$T/srv/c" "$T/elsewhere"
+printf '%s\n' /srv/a > "$DIRS"
+mkfifo "$T/srv/a/$NAME"
+UNN 0 --version="$V"
+skipped "a FIFO in a listed directory" "$T/srv/a/$NAME is not a regular file of at most 2 GiB; skipped"
+rm -f "$T/srv/a/$NAME"
+dd if=/dev/zero of="$T/srv/a/$NAME" bs=1 count=0 seek=$((3 * 1024 * 1024 * 1024)) 2>/dev/null
+UNN 0 --version="$V"
+skipped "a 3 GiB file in a listed directory" "$T/srv/a/$NAME is not a regular file of at most 2 GiB; skipped"
+check_clean "files a listed directory must not hand on"
 rm -rf "$T/srv" "$T/etc" "$T/var/cache/glibc-compat" "$FAKE" "$T/fakebin" "$T/fake.log"
 
 echo "== an interrupted run =="

@@ -990,10 +990,12 @@ static int has_text(const char *s, const char *text)
  *    sets LD_PRELOAD.
  * An assignment that sets LD_PRELOAD, in the arguments or in the string of
  * -S, always brings in GNU env when a program follows: the system env would
- * hand what it sets to a musl program unchecked. */
-static int env_runs_program(char *const argv[], size_t argc, char *const envp[])
+ * hand what it sets to a musl program unchecked. inherited says whether the
+ * caller's own LD_PRELOAD holds glibc libraries to hand on; without them only
+ * such an assignment counts. */
+static int env_runs_program(char *const argv[], size_t argc, char *const envp[], int inherited)
 {
-    int preload = 1;                             /* env's LD_PRELOAD reaches the program */
+    int preload = inherited;                     /* env's LD_PRELOAD reaches the program */
     int path = env_value(envp, "PATH") != NULL; /* the program is looked up through PATH */
     int split = 0;                               /* -S without LD_PRELOAD in its string */
     size_t i = 1;
@@ -1074,8 +1076,31 @@ static int stand_in_kind(const char *path, char *const argv[], size_t argc,
                          char *const envp[])
 {
     if (is_system_program(path, "env"))
-        return env_runs_program(argv, argc, envp) ? T_ENV : T_PASS;
+        return env_runs_program(argv, argc, envp, 1) ? T_ENV : T_PASS;
     return shell_by_path(path);
+}
+
+/* Does an argument after argv[0] mention "LD_PRELOAD="? A cheap test that
+ * comes before anything else when the caller hands on no glibc library. */
+static int mentions_preload(char *const argv[])
+{
+    if (!argv[0])
+        return 0;
+    for (size_t i = 1; argv[i]; i++)
+        if (has_text(argv[i], "LD_PRELOAD="))
+            return 1;
+    return 0;
+}
+
+/* The caller hands on no glibc library in LD_PRELOAD (it has none, or only
+ * musl libraries), but path is the system env and its own arguments set
+ * LD_PRELOAD for the program it runs: glibc-compat's GNU env stands in all
+ * the same. It is a glibc program, so this library looks after the
+ * LD_PRELOAD that it sets when it runs the program. */
+static int env_sets_preload(const char *path, char *const argv[], char *const envp[])
+{
+    return mentions_preload(argv) && is_system_program(path, "env") &&
+           env_runs_program(argv, count(argv), envp, 0);
 }
 
 /* glibc-compat's glibc program in place of the system one of this kind
@@ -1106,12 +1131,21 @@ static char *const *shell_argv(char **out, int kind, char *const argv[], size_t 
     return out;
 }
 
-/* The care path: LD_PRELOAD is set (envp and argv are not NULL). sh_fallback
- * reproduces execvp's "run it with the shell" on ENOEXEC. */
+/* The care path: LD_PRELOAD is set, or env's arguments set it (envp and argv
+ * are not NULL). sh_fallback reproduces execvp's "run it with the shell" on
+ * ENOEXEC. */
 static int compat_execve(const char *path, char *const argv[], char *const envp[],
                          int sh_fallback)
 {
     const char *pre = env_value(envp, "LD_PRELOAD");
+    if (!pre || !*pre) {
+        /* nothing to hand on: only env that sets LD_PRELOAD needs care */
+        if (env_sets_preload(path, argv, envp))
+            real_execve(GLIBC_COMPAT_ENV, argv, envp);
+        if (sh_fallback)
+            return real_execvpe(path, argv, envp);
+        return real_execve(path, argv, envp);
+    }
     size_t nenv = count(envp), argc = count(argv), plen = s_len(pre);
     if (nenv > MAX_ENV || argc > MAX_ARGS || plen > MAX_PRELOAD) {
         /* Too much to filter: unchanged, but with execvp's shell fallback
@@ -1149,9 +1183,11 @@ static int compat_execve(const char *path, char *const argv[], char *const envp[
     char *const *clean = preload_env(envp, pre, cls, 1, nenvp, buf, kept, &glibc);
     if (kind == T_FOREIGN) {
         /* The system shell itself (Steam starts every game with "/bin/sh
-         * -c") or env, with glibc libraries to hand on: glibc-compat's
-         * glibc program in its place keeps them for what it starts. */
-        int prog = glibc ? stand_in_kind(path, argv, argc, envp) : T_PASS;
+         * -c") or env, with glibc libraries to hand on, or env that sets
+         * LD_PRELOAD itself: glibc-compat's glibc program in its place keeps
+         * them for what it starts. */
+        int prog = glibc ? stand_in_kind(path, argv, argc, envp)
+                         : env_sets_preload(path, argv, envp) ? T_ENV : T_PASS;
         if (!prog)
             return real_execve(path, argv, clean);
         char *sargv[argc + 3];
@@ -1185,7 +1221,7 @@ static int do_execve(const char *path, char *const argv[], char *const envp[])
         return -1;
     }
     const char *pre = envp ? env_value(envp, "LD_PRELOAD") : NULL;
-    if (!path || !argv || !pre || !*pre || !is_active())
+    if (!path || !argv || ((!pre || !*pre) && (!envp || !mentions_preload(argv))) || !is_active())
         return real_execve(path, argv, envp);
     return compat_execve(path, argv, envp, 0);
 }
@@ -1255,7 +1291,7 @@ static int do_execvpe(const char *file, char *const argv[], char *const envp[])
         return -1;
     }
     const char *pre = envp ? env_value(envp, "LD_PRELOAD") : NULL;
-    if (!file || !argv || !pre || !*pre || !is_active())
+    if (!file || !argv || ((!pre || !*pre) && (!envp || !mentions_preload(argv))) || !is_active())
         return real_execvpe(file, argv, envp);
     return compat_execvpe(file, argv, envp);
 }
@@ -1387,8 +1423,13 @@ static int do_spawn(pid_t *pid, const char *path, const spawn_actions_ *fa,
                     const spawnattr_ *attr, char *const argv[], char *const envp[])
 {
     const char *pre = envp ? env_value(envp, "LD_PRELOAD") : NULL;
-    if (!path || !argv || !pre || !*pre || !is_active())
+    if (!path || !argv || !pre || !*pre || !is_active()) {
+        /* nothing to hand on: only env that sets LD_PRELOAD needs care */
+        if (path && argv && envp && env_sets_preload(path, argv, envp) && is_active() &&
+            real_posix_spawn(pid, GLIBC_COMPAT_ENV, fa, attr, argv, envp) == 0)
+            return 0;
         return real_posix_spawn(pid, path, fa, attr, argv, envp);
+    }
     size_t nenv = count(envp), argc = count(argv), plen = s_len(pre);
     if (nenv > MAX_ENV || argc > MAX_ARGS || plen > MAX_PRELOAD)
         return real_posix_spawn(pid, path, fa, attr, argv, envp);
@@ -1404,7 +1445,14 @@ static int do_spawn(pid_t *pid, const char *path, const spawn_actions_ *fa,
         return real_posix_spawn(pid, path, fa, attr, argv,
                                 preload_env(envp, pre, cls, 0, nenvp, buf, kept, NULL));
     int glibc;
-    if (!filter_preload(pre, cls, 1, kept, &glibc))
+    int dropped = filter_preload(pre, cls, 1, kept, &glibc);
+    /* No glibc library to hand on, but env sets LD_PRELOAD itself:
+     * glibc-compat's GNU env, without the musl libraries. */
+    if (!glibc && kind == T_FOREIGN && env_sets_preload(path, argv, envp) &&
+        real_posix_spawn(pid, GLIBC_COMPAT_ENV, fa, attr, argv,
+                         preload_env(envp, pre, cls, 0, nenvp, buf, kept, NULL)) == 0)
+        return 0;
+    if (!dropped)
         return real_posix_spawn(pid, path, fa, attr, argv, envp);
 
     /* glibc libraries to hand on: glibc-compat's glibc program keeps them,
@@ -1450,7 +1498,8 @@ EXPORT int posix_spawnp(pid_t *pid, const char *file, const spawn_actions_ *fa,
     if (!real_posix_spawnp || !real_posix_spawn)
         return ENOSYS_;
     const char *pre = envp ? env_value(envp, "LD_PRELOAD") : NULL;
-    if (!file || !*file || !argv || !pre || !*pre || !is_active())
+    if (!file || !*file || !argv || ((!pre || !*pre) && (!envp || !mentions_preload(argv))) ||
+        !is_active())
         return real_posix_spawnp(pid, file, fa, attr, argv, envp);
     if (has_slash(file))
         return do_spawn(pid, file, fa, attr, argv, envp);
@@ -1615,13 +1664,21 @@ EXPORT int system(const char *cmd)
 
 static mutex_ popen_lock;
 
-/* In a fork() child the lock may be held by a thread that does not exist
- * there any more. */
-static void popen_lock_reset(void)
+/* In a fork() child the locks may be held by a thread that does not exist
+ * there any more, and the system() calls of other threads, which system_users
+ * counts, do not go on there either. The child keeps the SIGINT and SIGQUIT
+ * dispositions it was forked with. */
+static void zero_bytes(void *v, size_t n)
 {
-    unsigned char *p = (unsigned char *)&popen_lock;
-    for (size_t i = 0; i < sizeof popen_lock; i++)
+    unsigned char *p = v;
+    for (size_t i = 0; i < n; i++)
         p[i] = 0;
+}
+static void locks_reset_in_child(void)
+{
+    zero_bytes(&popen_lock, sizeof popen_lock);
+    zero_bytes(&system_lock, sizeof system_lock);
+    system_users = 0;
 }
 
 static struct {
@@ -1819,5 +1876,5 @@ __attribute__((constructor)) static void glibc_compat_preload_init(void)
 {
     is_active();
     /* no DSO handle: the library is never unloaded */
-    __register_atfork(NULL, NULL, popen_lock_reset, NULL);
+    __register_atfork(NULL, NULL, locks_reset_in_child, NULL);
 }
